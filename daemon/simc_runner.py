@@ -1122,6 +1122,7 @@ def run_simc_build_reference(
             else (target_json if resolved_buffs_mode == "nobuff" and max_time == 300 and target_json else (builds_dir / fname))
         )
 
+        talent_fallback_used = False
         with tempfile.TemporaryDirectory(prefix="piloucoach_build_") as tmp_dir:
             tmp_profile = Path(tmp_dir) / f"build_{scen}.simc"
             tmp_profile.write_text(sim_text, encoding="utf-8", newline="\n")
@@ -1141,6 +1142,27 @@ def run_simc_build_reference(
             except (OSError, subprocess.SubprocessError) as exc:
                 results[scen] = {"status": "error", "cached": False, "error": str(exc), "key": cache_key, "command": cmd}
                 continue
+
+            if proc.returncode != 0 or not out_json_path.exists():
+                combined_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+                # Graceful fallback if a WCL/external talent string fails SimC version check: retry with same gear/spec, default APL talents
+                if re.search(r"^\s*talents\s*=", sim_text, re.M) and any(
+                    tok in combined_err for tok in ("talent", "loadout", "trait")
+                ):
+                    fallback_lines = [ln for ln in sim_text.splitlines() if not re.match(r"^\s*talents\s*=", ln)]
+                    tmp_profile.write_text("\n".join(fallback_lines) + "\n", encoding="utf-8", newline="\n")
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout_s if timeout_s > 0 else None,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and out_json_path.exists():
+                            talent_fallback_used = True
+                    except (OSError, subprocess.SubprocessError):
+                        pass
 
             if proc.returncode != 0 or not out_json_path.exists():
                 err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -1225,6 +1247,7 @@ def run_simc_build_reference(
             "buff_sig": buff_sig,
             "buffs_options": buff_options,
             "dps": round(dps_val, 1),
+            "talent_fallback": talent_fallback_used,
         }
 
     if cache_dirty:

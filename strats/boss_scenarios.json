@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-22T12:06:06",
+  "scenarios": {
+    "boss_3513_kith_ix": {
+      "scenario_id": "boss_3513_kith_ix",
+      "label": "Kith'ix (HeavyMovement + events)",
+      "source": "wcl_auto",
+      "mode": "raid",
+      "pull_kind": "boss",
+      "encounter_id": 3513,
+      "boss_name": "Kith'ix",
+      "fight_style": "HeavyMovement",
+      "scenario": "cleave",
+      "desired_targets": 1,
+      "duration_s": 296,
+      "buffs_mode": "raidbuff",
+      "bloodlust_time": null,
+      "raid_events": [
+        "/adds,count=4,first=35,cooldown=59,duration=14"
+      ],
+      "rationale": "Boss + vagues d'adds (4 adds, 23% dmg, ~14s / 59s) · fight_style=HeavyMovement · 296s · buffs=raidbuff",
+      "generated_at": "2026-12-22T12:05:20"
+    },
+    "boss_2609_melidrussa_chillworn": {
+      "scenario_id": "boss_2609_melidrussa_chillworn",
+      "label": "Melidrussa Chillworn (HeavyMovement)",
+      "source": "wcl_auto",
+      "mode": "mm+",
+      "pull_kind": "boss",
+      "encounter_id": 2609,
+      "boss_name": "Melidrussa Chillworn",
+      "fight_style": "HeavyMovement",
+      "scenario": "cleave",
+      "desired_targets": 2,
+      "duration_s": 190,
+      "buffs_mode": "nobuff",
+      "bloodlust_time": null,
+      "raid_events": [],
+      "rationale": "Boss conseil/cleave (2 cibles principales : Infused Whelp 67%, Melidrussa Chillworn 28%) · fight_style=HeavyMovement · 190s · buffs=nobuff",
+      "generated_at": "2026-12-22T12:06:06"
+    },
+    "boss_2606_kokia_blazehoof": {
+      "scenario_id": "boss_2606_kokia_blazehoof",
+      "label": "Kokia Blazehoof (HeavyMovement)",
+      "source": "wcl_auto",
+      "mode": "mm+",
+      "pull_kind": "boss",
+      "encounter_id": 2606,
+      "boss_name": "Kokia Blazehoof",
+      "fight_style": "HeavyMovement",
+      "scenario": "cleave",
+      "desired_targets": 2,
+      "duration_s": 195,
+      "buffs_mode": "nobuff",
+      "bloodlust_time": null,
+      "raid_events": [],
+      "rationale": "Boss conseil/cleave (2 cibles principales : Kokia Blazehoof 67%, Blazebound Firestorm 30%) · fight_style=HeavyMovement · 195s · buffs=nobuff",
+      "generated_at": "2026-12-22T12:06:06"
+    },
+    "boss_2623_kyrakka_and_erkhart_stormvein": {
+      "scenario_id": "boss_2623_kyrakka_and_erkhart_stormvein",
+      "label": "Kyrakka and Erkhart Stormvein (HeavyMovement)",
+      "source": "wcl_auto",
+      "mode": "mm+",
+      "pull_kind": "boss",
+      "encounter_id": 2623,
+      "boss_name": "Kyrakka and Erkhart Stormvein",
+      "fight_style": "HeavyMovement",
+      "scenario": "cleave",
+      "desired_targets": 3,
+      "duration_s": 197,
+      "buffs_mode": "nobuff",
+      "bloodlust_time": null,
+      "raid_events": [],
+      "rationale": "Boss conseil/cleave (3 cibles principales : Erkhart Stormvein 43%, Primal Thundercloud 36%, Kyrakka 21%) · fight_style=HeavyMovement · 197s · buffs=nobuff",
+      "generated_at": "2026-12-22T12:06:06"
+    }
+  }
+}
