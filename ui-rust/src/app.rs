@@ -1,8 +1,8 @@
-use crate::i18n::{strings, Lang};
-use crate::loader::{load_snapshot, AllStamps, CoachPaths, ConfigForm};
-use crate::models::{build_spell_rows, CoachSnapshot, GapEvent, PullRecord, SpellEntry};
+use crate::loader::{load_snapshot, AllStamps, CheckItem, CoachPaths, ConfigForm, HealthChecks};
+use crate::models::CoachSnapshot;
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use std::collections::VecDeque;
+use std::fs;
 use std::io::{BufRead, BufReader};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -15,106 +15,83 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_LOG_LINES: usize = 120;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 const COLOR_BG: Color32 = Color32::from_rgb(15, 18, 25);
 const COLOR_CARD: Color32 = Color32::from_rgb(24, 29, 40);
 const COLOR_ROW_ALT: Color32 = Color32::from_rgb(30, 36, 49);
 const COLOR_BORDER: Color32 = Color32::from_rgb(56, 66, 86);
 const COLOR_TEXT: Color32 = Color32::from_rgb(232, 238, 248);
-const COLOR_MUTED: Color32 = Color32::from_rgb(168, 181, 200);
+const COLOR_MUTED: Color32 = Color32::from_rgb(156, 170, 190);
 const COLOR_ACCENT: Color32 = Color32::from_rgb(96, 165, 250);
 const COLOR_GREEN: Color32 = Color32::from_rgb(74, 222, 128);
 const COLOR_RED: Color32 = Color32::from_rgb(248, 113, 113);
 const COLOR_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const COLOR_GRAY: Color32 = Color32::from_rgb(148, 163, 184);
 const COLOR_SELECT_BG: Color32 = Color32::from_rgb(30, 64, 115);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SortColumn {
-    Name,
-    RealCpm,
-    SimcCpm,
-    Delta,
-}
-
-enum ReanalyzeMsg {
+enum TaskMsg {
     Done(Result<String, String>),
 }
 
 enum LogMsg {
     Line(String),
-    Exited(String),
+    Exited,
 }
 
 pub struct PilouCoachApp {
     paths: CoachPaths,
+    config_form: ConfigForm,
+    checks: HealthChecks,
     stamps: AllStamps,
     snapshot: CoachSnapshot,
-    selected_pull_idx: Option<usize>,
     last_poll: Instant,
-    sort_col: SortColumn,
-    sort_desc: bool,
-    reanalyze_rx: Option<Receiver<ReanalyzeMsg>>,
-    reanalyze_status: Option<String>,
+    task_rx: Option<Receiver<TaskMsg>>,
+    task_status: Option<(String, bool)>,
     daemon_child: Option<Child>,
     daemon_rx: Option<Receiver<LogMsg>>,
     daemon_pid: Option<u32>,
     logs: VecDeque<String>,
     show_logs: bool,
-    activity_text: String,
-    lang: Lang,
-    config_form: ConfigForm,
-    show_config: bool,
 }
 
 impl PilouCoachApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_dark_theme(&cc.egui_ctx);
-        let mut paths = CoachPaths::default();
+        let paths = CoachPaths::auto_detect();
         let config_form = ConfigForm::load(&paths);
-        config_form.apply_to_paths(&mut paths);
-        let lang = Lang::from_code(&config_form.ui_lang);
+        let checks = HealthChecks::run(&paths, &config_form);
         let stamps = AllStamps::capture(&paths);
         let snapshot = load_snapshot(&paths);
-        let selected_pull_idx = if snapshot.pulls.is_empty() {
-            None
-        } else {
-            Some(snapshot.pulls.len() - 1)
-        };
 
         let mut app = Self {
             paths,
+            config_form,
+            checks,
             stamps,
             snapshot,
-            selected_pull_idx,
             last_poll: Instant::now(),
-            sort_col: SortColumn::RealCpm,
-            sort_desc: true,
-            reanalyze_rx: None,
-            reanalyze_status: None,
+            task_rx: None,
+            task_status: None,
             daemon_child: None,
             daemon_rx: None,
             daemon_pid: None,
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
-            show_logs: true,
-            activity_text: "Initialisation...".to_string(),
-            lang,
-            config_form,
-            show_config: false,
+            show_logs: false,
         };
-        app.push_log(format!(
-            "[UI] Données chargées ({} pulls)",
-            app.snapshot.pulls.len()
-        ));
+        app.push_log(format!("[UI] Racine projet : {}", app.paths.root.display()));
+        for w in &app.snapshot.warnings.clone() {
+            app.push_log(format!("[Err] {w}"));
+        }
         app.start_daemon();
         app
     }
 
     fn push_log(&mut self, line: String) {
         let ts = short_now_hms();
-        let formatted = format!("[{ts}] {line}");
         if self.logs.len() >= MAX_LOG_LINES {
             self.logs.pop_front();
         }
-        self.logs.push_back(formatted);
+        self.logs.push_back(format!("[{ts}] {line}"));
     }
 
     fn start_daemon(&mut self) {
@@ -125,6 +102,7 @@ impl PilouCoachApp {
         cmd.arg("-u")
             .arg(&self.paths.watch_coach_py)
             .arg("--coach")
+            .current_dir(&self.paths.root)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .stdout(Stdio::piped())
@@ -146,7 +124,7 @@ impl PilouCoachApp {
                                 let _ = tx_out.send(LogMsg::Line(format!("[Daemon] {trimmed}")));
                             }
                         }
-                        let _ = tx_out.send(LogMsg::Exited("Flux stdout fermé".to_string()));
+                        let _ = tx_out.send(LogMsg::Exited);
                     });
                 }
                 if let Some(stderr) = child.stderr.take() {
@@ -165,11 +143,10 @@ impl PilouCoachApp {
                 self.daemon_child = Some(child);
                 self.daemon_rx = Some(rx);
                 self.daemon_pid = Some(pid);
-                self.activity_text = format!("Daemon actif (PID {pid}) — surveillance log & fichiers (2s)");
                 self.push_log(format!("[UI] Daemon démarré (PID {pid}) : watch_coach.py --coach"));
             }
             Err(e) => {
-                self.activity_text = format!("Erreur démarrage daemon : {e}");
+                self.task_status = Some((format!("Erreur lancement daemon : {e}"), false));
                 self.push_log(format!("[Err] Impossible de lancer watch_coach.py : {e}"));
             }
         }
@@ -181,7 +158,6 @@ impl PilouCoachApp {
             let _ = child.kill();
             let _ = child.wait();
             self.daemon_rx = None;
-            self.activity_text = "Daemon arrêté (lecture seule des fichiers)".to_string();
             self.push_log(format!(
                 "[UI] Daemon arrêté{}",
                 pid.map(|p| format!(" (PID {p})")).unwrap_or_default()
@@ -192,49 +168,29 @@ impl PilouCoachApp {
     fn reload_if_changed(&mut self, force: bool) {
         let new_stamps = AllStamps::capture(&self.paths);
         if force || new_stamps != self.stamps {
-            let prev_len = self.snapshot.pulls.len();
-            let was_on_latest = self
-                .selected_pull_idx
-                .map(|i| prev_len > 0 && i == prev_len - 1)
-                .unwrap_or(true);
-
             self.snapshot = load_snapshot(&self.paths);
             self.stamps = new_stamps;
-
-            if self.snapshot.pulls.is_empty() {
-                self.selected_pull_idx = None;
-            } else if was_on_latest || self.selected_pull_idx.unwrap_or(0) >= self.snapshot.pulls.len() {
-                self.selected_pull_idx = Some(self.snapshot.pulls.len() - 1);
-            }
-
-            let new_len = self.snapshot.pulls.len();
-            if force || new_len != prev_len {
-                self.push_log(format!("[UI] Données rechargées ({new_len} pulls)"));
-            } else {
-                self.push_log("[UI] Fichiers mis à jour — vue rafraîchie".to_string());
-            }
+            self.push_log("[UI] Statut rafraîchi".to_string());
         }
     }
 
-    fn run_watch_coach_task(&mut self, args: Vec<&'static str>, label: &'static str) {
-        if self.reanalyze_rx.is_some() {
+    fn trigger_reanalyze_latest(&mut self) {
+        if self.task_rx.is_some() {
             return;
         }
         let script = self.paths.watch_coach_py.clone();
+        let root = self.paths.root.clone();
         let (tx, rx) = mpsc::channel();
-        self.reanalyze_rx = Some(rx);
-        self.reanalyze_status = Some(format!("{label} en cours..."));
-        self.activity_text = format!("{label} en cours...");
-        self.push_log(format!(
-            "[UI] Lancement : watch_coach.py {}",
-            args.join(" ")
-        ));
+        self.task_rx = Some(rx);
+        self.task_status = Some(("Réanalyse en cours...".to_string(), true));
+        self.push_log("[UI] Lancement : watch_coach.py --analyze-pulls --coach".to_string());
 
         thread::spawn(move || {
             let mut cmd = Command::new("python");
             cmd.arg("-u")
                 .arg(&script)
-                .args(&args)
+                .args(["--analyze-pulls", "--coach"])
+                .current_dir(&root)
                 .env("PYTHONUTF8", "1")
                 .env("PYTHONIOENCODING", "utf-8");
             #[cfg(windows)]
@@ -242,7 +198,7 @@ impl PilouCoachApp {
             let output = cmd.output();
 
             let msg = match output {
-                Ok(out) if out.status.success() => Ok(format!("{label} OK")),
+                Ok(out) if out.status.success() => Ok("Réanalyse terminée".to_string()),
                 Ok(out) => {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     Err(if err.is_empty() {
@@ -251,36 +207,91 @@ impl PilouCoachApp {
                         err.lines().last().unwrap_or("Erreur").to_string()
                     })
                 }
-                Err(e) => Err(format!("Lancement python impossible: {e}")),
+                Err(e) => Err(format!("Lancement python impossible : {e}")),
             };
-            let _ = tx.send(ReanalyzeMsg::Done(msg));
+            let _ = tx.send(TaskMsg::Done(msg));
         });
     }
 
-    fn trigger_reanalyze(&mut self) {
-        self.run_watch_coach_task(vec!["--analyze-pulls", "--coach"], "Réanalyse");
+    fn open_dashweb(&mut self) {
+        let url = self.config_form.web_url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.task_status = Some(("URL invalide (http:// ou https:// requis)".to_string(), false));
+            self.push_log(format!("[Err] URL DashWeb refusée : {url}"));
+            return;
+        }
+        #[cfg(windows)]
+        let res = {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "start", "", &url])
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn()
+        };
+        #[cfg(not(windows))]
+        let res = Command::new("xdg-open").arg(&url).spawn();
+
+        match res {
+            Ok(_) => self.push_log(format!("[UI] Ouverture DashWeb : {url}")),
+            Err(e) => {
+                self.task_status = Some((format!("Erreur navigateur : {e}"), false));
+                self.push_log(format!("[Err] Ouverture DashWeb : {e}"));
+            }
+        }
     }
 
-    fn trigger_reprocess_latest(&mut self) {
-        self.run_watch_coach_task(vec!["--reprocess-latest", "--coach"], "Retraitement log");
+    fn open_ai_prompts(&mut self) {
+        let dir = self.paths.ai_prompts_dir.clone();
+        if let Err(e) = fs::create_dir_all(&dir) {
+            self.push_log(format!("[Err] Création dossier ai_prompts : {e}"));
+        }
+        #[cfg(windows)]
+        let res = Command::new("explorer").arg(&dir).spawn();
+        #[cfg(not(windows))]
+        let res = Command::new("xdg-open").arg(&dir).spawn();
+
+        match res {
+            Ok(_) => self.push_log(format!("[UI] Ouverture dossier : {}", dir.display())),
+            Err(e) => {
+                self.task_status = Some((format!("Erreur explorateur : {e}"), false));
+                self.push_log(format!("[Err] Ouverture ai_prompts : {e}"));
+            }
+        }
+    }
+
+    fn save_config(&mut self, restart_if_running: bool) {
+        match self.config_form.save(&self.paths.config_json) {
+            Ok(()) => {
+                self.checks = HealthChecks::run(&self.paths, &self.config_form);
+                self.reload_if_changed(true);
+                self.task_status = Some(("Configuration enregistrée".to_string(), true));
+                self.push_log("[UI] daemon/config.json enregistré".to_string());
+                if restart_if_running && self.daemon_child.is_some() {
+                    self.stop_daemon();
+                    self.start_daemon();
+                }
+            }
+            Err(e) => {
+                self.task_status = Some((format!("Erreur sauvegarde : {e}"), false));
+                self.push_log(format!("[Err] Sauvegarde config.json : {e}"));
+            }
+        }
     }
 
     fn poll_background(&mut self) {
-        // Drain daemon output messages without blocking UI.
-        let mut pending_lines = Vec::new();
-        let mut daemon_exited = false;
+        let mut pending = Vec::new();
+        let mut exited = false;
         if let Some(rx) = &self.daemon_rx {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
-                    LogMsg::Line(line) => pending_lines.push(line),
-                    LogMsg::Exited(_) => daemon_exited = true,
+                    LogMsg::Line(line) => pending.push(line),
+                    LogMsg::Exited => exited = true,
                 }
             }
         }
-        for line in pending_lines {
-            if line.contains("Poteau termine") || line.contains("[Coach]") {
-                self.activity_text = line.clone();
-            }
+        for line in pending {
             self.push_log(line);
         }
 
@@ -289,33 +300,27 @@ impl PilouCoachApp {
                 let pid = self.daemon_pid.take();
                 self.daemon_child = None;
                 self.daemon_rx = None;
-                self.activity_text = format!("Daemon terminé ({status})");
                 self.push_log(format!(
                     "[Err] Daemon arrêté ({status}){}",
                     pid.map(|p| format!(" PID {p}")).unwrap_or_default()
                 ));
             }
-        } else if daemon_exited {
+        } else if exited {
             self.daemon_rx = None;
         }
 
-        if let Some(rx) = &self.reanalyze_rx {
-            if let Ok(ReanalyzeMsg::Done(res)) = rx.try_recv() {
-                self.reanalyze_rx = None;
+        if let Some(rx) = &self.task_rx {
+            if let Ok(TaskMsg::Done(res)) = rx.try_recv() {
+                self.task_rx = None;
                 match res {
                     Ok(ok) => {
-                        self.reanalyze_status = Some(ok.clone());
+                        self.task_status = Some((ok.clone(), true));
                         self.push_log(format!("[UI] {ok}"));
                     }
                     Err(err) => {
-                        self.reanalyze_status = Some(format!("Err: {err}"));
+                        self.task_status = Some((err.clone(), false));
                         self.push_log(format!("[Err] Réanalyse : {err}"));
                     }
-                }
-                if let Some(pid) = self.daemon_pid {
-                    self.activity_text = format!("Daemon actif (PID {pid}) — surveillance log & fichiers (2s)");
-                } else {
-                    self.activity_text = "Daemon arrêté (lecture seule des fichiers)".to_string();
                 }
                 self.reload_if_changed(true);
             }
@@ -327,539 +332,274 @@ impl PilouCoachApp {
         }
     }
 
-    fn active_pull(&self) -> Option<&PullRecord> {
-        self.selected_pull_idx
-            .and_then(|idx| self.snapshot.pulls.get(idx))
-            .or(self.snapshot.last_pull.as_ref())
-    }
+    fn render_header(&mut self, ui: &mut egui::Ui) {
+        let running = self.daemon_child.is_some();
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot_color, status_text) = if running {
+                    (COLOR_GREEN, "Service actif")
+                } else {
+                    (COLOR_GRAY, "Arrêté")
+                };
+                ui.label(RichText::new("●").size(16.0).color(dot_color));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(status_text).strong().size(15.0).color(COLOR_TEXT));
+                    let sub = match self.daemon_pid {
+                        Some(pid) => format!("watch_coach.py --coach  (PID {pid})"),
+                        None => "watch_coach.py --coach".to_string(),
+                    };
+                    ui.label(RichText::new(sub).small().color(COLOR_MUTED));
+                });
 
-    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
-        let s = strings(self.lang);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("PilouCoach")
-                    .strong()
-                    .size(16.0)
-                    .color(COLOR_ACCENT),
-            );
-            ui.separator();
-
-            // SimC status
-            let simc_cache_count = self
-                .snapshot
-                .simc_cache
-                .as_ref()
-                .map(|c| c.entries.len())
-                .unwrap_or(0);
-            let mode = &self.snapshot.data_lua.mode;
-            let unsim = self.snapshot.data_lua.unsimulated_items;
-            let mode_color = if mode == "simc" {
-                COLOR_GREEN
-            } else {
-                COLOR_AMBER
-            };
-            ui.label(RichText::new(format!("SimC: {mode}")).color(mode_color));
-            ui.label(
-                RichText::new(format!(
-                    "| cache: {simc_cache_count} | {}: {unsim}",
-                    s.unsimulated
-                ))
-                .color(COLOR_MUTED),
-            );
-            ui.separator();
-
-            // LLM tokens status
-            if let Some(llm) = self
-                .snapshot
-                .gemini
-                .as_ref()
-                .and_then(|g| g.llm.as_ref())
-            {
-                if llm.status == "ok" {
-                    let tok_label = if llm.cached {
-                        format!(
-                            "LLM: cache (0 tok, orig {}/{})",
-                            llm.cached_prompt_tokens, llm.cached_completion_tokens
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_text = if running { "Stop" } else { "Start" };
+                    let btn_color = if running { COLOR_RED } else { COLOR_GREEN };
+                    if ui
+                        .add_sized(
+                            [74.0, 28.0],
+                            egui::Button::new(RichText::new(btn_text).strong().color(btn_color)),
                         )
-                    } else {
-                        format!("LLM: {}/{} tok", llm.prompt_tokens, llm.completion_tokens)
-                    };
-                    ui.label(RichText::new(tok_label).color(Color32::from_rgb(167, 139, 250)));
-                } else {
-                    ui.label(RichText::new("LLM: err").color(COLOR_RED));
-                }
-            } else {
-                ui.label(RichText::new("LLM: 0 tok").color(COLOR_MUTED));
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(s.config_btn).clicked() {
-                    self.show_config = !self.show_config;
-                }
-                if ui
-                    .button(RichText::new(self.lang.code().to_uppercase()).strong())
-                    .clicked()
-                {
-                    self.lang = self.lang.toggle();
-                    self.config_form.ui_lang = self.lang.code().to_string();
-                    let _ = self.config_form.save(&self.paths.config_json);
-                }
-
-                let busy = self.reanalyze_rx.is_some();
-                let btn_label = if busy {
-                    s.analyzing
-                } else {
-                    s.reanalyze
-                };
-                if ui
-                    .add_enabled(!busy, egui::Button::new(btn_label))
-                    .clicked()
-                {
-                    self.trigger_reanalyze();
-                }
-
-                if ui
-                    .add_enabled(!busy, egui::Button::new(s.reprocess_log))
-                    .clicked()
-                {
-                    self.trigger_reprocess_latest();
-                }
-
-                let daemon_running = self.daemon_child.is_some();
-                let d_label = if daemon_running {
-                    "Daemon ON"
-                } else {
-                    "Daemon OFF"
-                };
-                let d_color = if daemon_running {
-                    COLOR_GREEN
-                } else {
-                    COLOR_RED
-                };
-                if ui
-                    .button(RichText::new(d_label).strong().color(d_color))
-                    .clicked()
-                {
-                    if daemon_running {
-                        self.stop_daemon();
-                    } else {
-                        self.start_daemon();
+                        .clicked()
+                    {
+                        if running {
+                            self.stop_daemon();
+                        } else {
+                            self.start_daemon();
+                        }
                     }
-                }
-
-                if busy {
-                    ui.spinner();
-                } else if let Some(status) = &self.reanalyze_status {
-                    let color = if status.starts_with("Err:") {
-                        COLOR_RED
-                    } else {
-                        COLOR_GREEN
-                    };
-                    ui.label(RichText::new(status).small().color(color));
-                }
+                });
             });
         });
     }
 
-    fn render_config_window(&mut self, ctx: &egui::Context) {
-        if !self.show_config {
-            return;
-        }
-        let s = strings(self.lang);
-        let mut open = self.show_config;
-        let mut should_save = false;
-        let mut should_close = false;
-
-        egui::Window::new(s.config_title)
-            .open(&mut open)
-            .resizable(true)
-            .default_width(580.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
-                    egui::Grid::new("cfg_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 6.0])
-                        .show(ui, |ui| {
-                            config_row(ui, "player", &mut self.config_form.player);
-                            config_row(ui, "wow_dir", &mut self.config_form.wow_dir);
-                            config_row(ui, "combat_log", &mut self.config_form.combat_log);
-                            config_row(ui, "saved_vars", &mut self.config_form.saved_vars);
-                            config_row(ui, "out_data (Data.lua)", &mut self.config_form.out_data);
-                            config_row(ui, "last_pull", &mut self.config_form.last_pull);
-                            config_row(ui, "pulls_history", &mut self.config_form.pulls_history);
-                            config_row(ui, "gemini_file", &mut self.config_form.gemini_file);
-                            config_row(ui, "simc_cache", &mut self.config_form.simc_cache);
-                            config_row(ui, "simc_exe", &mut self.config_form.simc_exe);
-                            config_row(ui, "profile (.simc)", &mut self.config_form.profile);
-                            config_row(ui, "simc_json (_test_out)", &mut self.config_form.simc_json);
-                            config_row(ui, "llm_model", &mut self.config_form.llm_model);
-                        });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new(s.save).strong().color(COLOR_GREEN)).clicked() {
-                        should_save = true;
-                    }
-                    if ui.button(s.close).clicked() {
-                        should_close = true;
-                    }
-                });
-            });
-
-        self.show_config = open && !should_close;
-        if should_save {
-            self.config_form.ui_lang = self.lang.code().to_string();
-            match self.config_form.save(&self.paths.config_json) {
-                Ok(()) => {
-                    self.config_form.apply_to_paths(&mut self.paths);
-                    self.reload_if_changed(true);
-                    self.push_log("[UI] Configuration enregistrée (config.json)".to_string());
-                    if self.daemon_child.is_some() {
-                        self.stop_daemon();
-                        self.start_daemon();
-                    }
-                    self.show_config = false;
-                }
-                Err(e) => {
-                    self.push_log(format!("[Err] Sauvegarde config.json : {e}"));
-                }
-            }
-        }
-    }
-
-    fn render_history_panel(&mut self, ui: &mut egui::Ui) {
-        let s = strings(self.lang);
-        ui.label(
-            RichText::new(s.history)
-                .strong()
-                .size(14.0)
-                .color(COLOR_TEXT),
-        );
-        ui.add_space(6.0);
-        if self.snapshot.pulls.is_empty() {
-            ui.label(RichText::new(s.no_pull).color(COLOR_MUTED));
-            return;
-        }
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for idx in (0..self.snapshot.pulls.len()).rev() {
-                let pull = &self.snapshot.pulls[idx];
-                let selected = self.selected_pull_idx == Some(idx);
-                let text_color = if selected { COLOR_TEXT } else { Color32::from_rgb(210, 220, 235) };
-                let label = format!(
-                    "#{:02}  {}  ({:.0}s)\n{} DPS  |  {} {}",
-                    idx + 1,
-                    pull.short_time(),
-                    pull.duration_s,
-                    format_int(pull.dps.round() as i64),
-                    pull.gcd_gaps_gt_1_6s,
-                    s.gaps_unit,
-                );
-                let resp = ui.add_sized(
-                    [ui.available_width(), 42.0],
-                    egui::SelectableLabel::new(
-                        selected,
-                        RichText::new(label).size(12.0).color(text_color),
+    fn render_summary(&self, ui: &mut egui::Ui) {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (time_str, dps_str) = match &self.snapshot.last_pull {
+                    Some(pull) => (
+                        pull.short_time(),
+                        format!("{} DPS", format_int(pull.dps.round() as i64)),
                     ),
-                );
-                if resp.clicked() {
-                    self.selected_pull_idx = Some(idx);
-                }
-                ui.add_space(2.0);
-            }
+                    None => ("—".to_string(), "aucun pull".to_string()),
+                };
+                ui.label(RichText::new("Dernier pull :").small().color(COLOR_MUTED));
+                ui.label(RichText::new(time_str).small().strong().color(COLOR_TEXT));
+                ui.label(RichText::new("·").color(COLOR_MUTED));
+                ui.label(RichText::new(dps_str).small().strong().color(COLOR_GREEN));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mode = &self.snapshot.data_lua.mode;
+                    let mode_color = if mode == "simc" {
+                        COLOR_GREEN
+                    } else {
+                        COLOR_AMBER
+                    };
+                    ui.label(RichText::new(mode).small().strong().color(mode_color));
+                    ui.label(RichText::new("SimC :").small().color(COLOR_MUTED));
+                });
+            });
         });
     }
 
-    fn render_kpis(&self, ui: &mut egui::Ui, pull: &PullRecord, simc_cpm: Option<f64>) {
-        let is_latest = self
-            .selected_pull_idx
-            .map(|i| i + 1 == self.snapshot.pulls.len())
-            .unwrap_or(true);
+    fn render_actions(&mut self, ui: &mut egui::Ui) {
+        let has_web_url = !self.config_form.web_url.trim().is_empty();
+        let busy = self.task_rx.is_some();
 
-        // Prefer compact payload filtered gap count on the latest pull when available.
-        let (gaps_count, max_gap_s) = if is_latest {
-            if let Some(cp) = self
-                .snapshot
-                .gemini
-                .as_ref()
-                .and_then(|g| g.compact_payload.as_ref())
-            {
-                (cp.gcd_gaps_gt_1_6s, cp.max_gap_s)
-            } else {
-                (pull.gcd_gaps_gt_1_6s, pull.max_gap_s)
+        ui.horizontal_wrapped(|ui| {
+            let web_btn = egui::Button::new("Ouvrir DashWeb");
+            let resp = ui.add_enabled(has_web_url, web_btn);
+            if !has_web_url {
+                resp.on_disabled_hover_text("Définissez web_url dans Options avancées");
+            } else if resp.clicked() {
+                self.open_dashweb();
             }
-        } else {
-            (pull.gcd_gaps_gt_1_6s, pull.max_gap_s)
-        };
 
-        let real_cpm = pull.casts_per_min();
-        let cpm_sub = match simc_cpm {
-            Some(sc) => format!("SimC {:.1} ({:+.1})", sc, real_cpm - sc),
-            None => "SimC N/A".to_string(),
-        };
-        let s = strings(self.lang);
-        let dps_sub = match pull.delta_vs_prev.as_ref().and_then(|d| d.dps_pct) {
-            Some(pct) => format!("{:+.1}% {}", pct, s.vs_prev),
-            None => pull.target.chars().take(22).collect(),
-        };
+            if ui.button("Ouvrir ai_prompts").clicked() {
+                self.open_ai_prompts();
+            }
 
-        ui.columns(4, |cols| {
-            kpi_card(
-                &mut cols[0],
-                s.kpi_duration,
-                &format!("{:.1}s", pull.duration_s),
-                &pull.short_time(),
-                COLOR_ACCENT,
-            );
-            kpi_card(
-                &mut cols[1],
-                s.kpi_dps,
-                &format_int(pull.dps.round() as i64),
-                &dps_sub,
-                COLOR_GREEN,
-            );
-            let cpm_color = match simc_cpm {
-                Some(sc) if real_cpm + 2.0 < sc => COLOR_AMBER,
-                Some(_) => COLOR_GREEN,
-                None => Color32::WHITE,
-            };
-            kpi_card(
-                &mut cols[2],
-                s.kpi_cpm,
-                &format!("{:.1}", real_cpm),
-                &cpm_sub,
-                cpm_color,
-            );
-            let gap_color = if gaps_count == 0 {
-                COLOR_GREEN
-            } else if gaps_count <= 2 {
-                COLOR_AMBER
+            let re_label = if busy {
+                "Analyse..."
             } else {
-                COLOR_RED
+                "Réanalyser dernier pull"
             };
-            kpi_card(
-                &mut cols[3],
-                s.kpi_gaps,
-                &format!("{gaps_count}"),
-                &format!("max {:.2}s", max_gap_s),
-                gap_color,
-            );
+            if ui.add_enabled(!busy, egui::Button::new(re_label)).clicked() {
+                self.trigger_reanalyze_latest();
+            }
+
+            let log_btn = if self.show_logs {
+                "Journal ▾"
+            } else {
+                "Journal ▸"
+            };
+            if ui.button(log_btn).clicked() {
+                self.show_logs = !self.show_logs;
+            }
         });
+
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Réanalyse en cours...").small().color(COLOR_MUTED));
+            });
+        } else if let Some((msg, ok)) = &self.task_status {
+            let color = if *ok { COLOR_GREEN } else { COLOR_RED };
+            ui.label(RichText::new(msg).small().color(color));
+        }
     }
 
-    fn render_coach_card(&self, ui: &mut egui::Ui) {
-        let s = strings(self.lang);
+    fn render_checks(&mut self, ui: &mut egui::Ui) {
+        let any_missing = self.checks.any_missing();
+        let mut save_requested = false;
+
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(s.coach_card)
+                    RichText::new("Auto-détection")
+                        .small()
                         .strong()
-                        .size(13.5)
                         .color(COLOR_ACCENT),
                 );
-                if let Some(llm) = self
-                    .snapshot
-                    .gemini
-                    .as_ref()
-                    .and_then(|g| g.llm.as_ref())
-                {
-                    if !llm.model.is_empty() {
-                        ui.label(
-                            RichText::new(format!("({})", llm.model))
-                                .small()
-                                .color(COLOR_MUTED),
-                        );
-                    }
-                }
-            });
-            ui.add_space(4.0);
-
-            if let Some(llm) = self
-                .snapshot
-                .gemini
-                .as_ref()
-                .and_then(|g| g.llm.as_ref())
-            {
-                if llm.status == "ok" {
-                    let (diag, critique, action) = llm.structured_advice();
-                    advice_row(ui, s.diag, &diag, COLOR_ACCENT);
-                    advice_row(ui, s.critical, &critique, COLOR_AMBER);
-                    advice_row(ui, s.next_action, &action, COLOR_GREEN);
-                } else {
-                    ui.label(
-                        RichText::new(format!("Erreur LLM : {}", llm.error)).color(COLOR_RED),
-                    );
-                }
-            } else {
-                ui.label(
-                    RichText::new(s.no_ai_advice)
-                        .color(COLOR_MUTED),
-                );
-            }
-        });
-    }
-
-    fn render_spells_table(
-        &mut self,
-        ui: &mut egui::Ui,
-        real_spells: &[SpellEntry],
-        simc_actions: &[SpellEntry],
-    ) {
-        let mut rows = build_spell_rows(real_spells, simc_actions);
-        rows.sort_by(|a, b| {
-            let ord = match self.sort_col {
-                SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortColumn::RealCpm => a
-                    .real_cpm
-                    .partial_cmp(&b.real_cpm)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                SortColumn::SimcCpm => a
-                    .simc_cpm
-                    .unwrap_or(-1.0)
-                    .partial_cmp(&b.simc_cpm.unwrap_or(-1.0))
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                SortColumn::Delta => a
-                    .delta_cpm
-                    .unwrap_or(f64::NEG_INFINITY)
-                    .partial_cmp(&b.delta_cpm.unwrap_or(f64::NEG_INFINITY))
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            };
-            if self.sort_desc {
-                ord.reverse()
-            } else {
-                ord
-            }
-        });
-
-        let s = strings(self.lang);
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(s.spells_title).strong().size(13.0));
-            ui.add_space(4.0);
-
-            egui::Grid::new("spells_grid")
-                .striped(true)
-                .num_columns(4)
-                .spacing([12.0, 4.0])
-                .min_col_width(58.0)
-                .show(ui, |ui| {
-                    self.sort_header(ui, s.col_spell, SortColumn::Name);
-                    self.sort_header(ui, s.col_real, SortColumn::RealCpm);
-                    self.sort_header(ui, s.col_simc, SortColumn::SimcCpm);
-                    self.sort_header(ui, s.col_delta, SortColumn::Delta);
-                    ui.end_row();
-
-                    for row in rows.iter().take(12) {
-                        ui.label(RichText::new(&row.name).size(12.5).color(COLOR_TEXT));
-                        ui.label(
-                            RichText::new(format!("{:.2}", row.real_cpm))
-                                .size(12.5)
-                                .monospace()
-                                .color(COLOR_TEXT),
-                        );
-                        match row.simc_cpm {
-                            Some(s) => ui.label(
-                                RichText::new(format!("{s:.2}"))
-                                    .size(12.5)
-                                    .monospace()
-                                    .color(COLOR_MUTED),
-                            ),
-                            None => ui.label(RichText::new("—").size(12.5).color(COLOR_MUTED)),
-                        };
-                        match row.delta_cpm {
-                            Some(d) => {
-                                let color = if d > 0.5 {
-                                    COLOR_GREEN
-                                } else if d < -0.5 {
-                                    COLOR_RED
-                                } else {
-                                    COLOR_MUTED
-                                };
-                                ui.label(
-                                    RichText::new(format!("{d:+.2}"))
-                                        .size(12.5)
-                                        .strong()
-                                        .monospace()
-                                        .color(color),
-                                );
-                            }
-                            None => {
-                                ui.label(RichText::new("—").size(12.5).color(COLOR_MUTED));
-                            }
-                        }
-                        ui.end_row();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Revérifier").clicked() {
+                        self.checks = HealthChecks::run(&self.paths, &self.config_form);
                     }
                 });
-        });
-    }
+            });
+            ui.add_space(2.0);
 
-    fn sort_header(&mut self, ui: &mut egui::Ui, label: &str, col: SortColumn) {
-        let arrow = if self.sort_col == col {
-            if self.sort_desc { " [v]" } else { " [^]" }
-        } else {
-            ""
-        };
-        let color = if self.sort_col == col {
-            COLOR_TEXT
-        } else {
-            COLOR_MUTED
-        };
-        if ui
-            .selectable_label(
-                self.sort_col == col,
-                RichText::new(format!("{label}{arrow}"))
-                    .strong()
-                    .size(12.5)
-                    .color(color),
-            )
-            .clicked()
-        {
-            if self.sort_col == col {
-                self.sort_desc = !self.sort_desc;
-            } else {
-                self.sort_col = col;
-                self.sort_desc = col != SortColumn::Name;
+            check_row(ui, "Logs WoW", &self.checks.wow_logs);
+            check_row(ui, "SavedVariables", &self.checks.saved_vars);
+            check_row(ui, "simc.exe", &self.checks.simc_exe);
+            check_row(ui, "Profil pilou.simc", &self.checks.simc_profile);
+            check_row(ui, "Clé / endpoint LLM", &self.checks.llm);
+
+            if any_missing {
+                ui.separator();
+                ui.label(
+                    RichText::new("Éléments manquants — complétez ci-dessous :")
+                        .small()
+                        .color(COLOR_AMBER),
+                );
+                egui::Grid::new("missing_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        if !self.checks.wow_logs.ok {
+                            inline_input(ui, "combat_log / dossier", &mut self.config_form.combat_log);
+                        }
+                        if !self.checks.saved_vars.ok {
+                            inline_input(ui, "saved_vars", &mut self.config_form.saved_vars);
+                        }
+                        if !self.checks.simc_exe.ok {
+                            inline_input(ui, "simc_exe", &mut self.config_form.simc_exe);
+                        }
+                        if !self.checks.simc_profile.ok {
+                            inline_input(ui, "profile (.simc)", &mut self.config_form.profile);
+                        }
+                        if !self.checks.llm.ok {
+                            inline_input(ui, "llm_endpoint", &mut self.config_form.llm_endpoint);
+                            inline_input(ui, "llm_api_key", &mut self.config_form.llm_api_key);
+                        }
+                    });
+                if ui
+                    .button(RichText::new("Enregistrer").small().strong().color(COLOR_GREEN))
+                    .clicked()
+                {
+                    save_requested = true;
+                }
             }
+        });
+
+        if save_requested {
+            self.save_config(true);
         }
     }
 
-    fn render_top_gaps(&self, ui: &mut egui::Ui, gaps: &[GapEvent]) {
-        let s = strings(self.lang);
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(s.top_gaps_title).strong().size(13.0));
-            ui.add_space(4.0);
-            if gaps.is_empty() {
+    fn render_advanced(&mut self, ui: &mut egui::Ui) {
+        let mut save_requested = false;
+        egui::CollapsingHeader::new(RichText::new("Options avancées").small().color(COLOR_MUTED))
+            .default_open(false)
+            .show(ui, |ui| {
                 ui.label(
-                    RichText::new(s.no_gaps)
+                    RichText::new(format!("Racine : {}", self.paths.root.display()))
                         .small()
-                        .color(COLOR_GREEN),
+                        .color(COLOR_MUTED),
                 );
-                return;
-            }
+                ui.add_space(4.0);
+                egui::Grid::new("adv_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        inline_input(ui, "web_url (DashWeb)", &mut self.config_form.web_url);
+                        inline_input(ui, "wow_dir", &mut self.config_form.wow_dir);
+                        inline_input(ui, "combat_log", &mut self.config_form.combat_log);
+                        inline_input(ui, "saved_vars", &mut self.config_form.saved_vars);
+                        inline_input(ui, "simc_exe", &mut self.config_form.simc_exe);
+                        inline_input(ui, "profile (.simc)", &mut self.config_form.profile);
+                        inline_input(ui, "llm_endpoint", &mut self.config_form.llm_endpoint);
+                        inline_input(ui, "llm_model", &mut self.config_form.llm_model);
+                        ui.label(RichText::new("llm_api_key").small().color(COLOR_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config_form.llm_api_key)
+                                .password(true)
+                                .desired_width(250.0),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(4.0);
+                if ui
+                    .button(RichText::new("Enregistrer").small().strong().color(COLOR_GREEN))
+                    .clicked()
+                {
+                    save_requested = true;
+                }
+            });
 
-            for gap in gaps.iter().take(5) {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("t={:.1}s", gap.at_s))
-                            .small()
-                            .monospace()
-                            .color(COLOR_MUTED),
-                    );
-                    ui.label(
-                        RichText::new(format!("{:.2}s", gap.gap_s))
-                            .small()
-                            .strong()
-                            .monospace()
-                            .color(if gap.gap_s >= 2.5 { COLOR_RED } else { COLOR_AMBER }),
-                    );
-                    let from = if gap.from.is_empty() { "?" } else { &gap.from };
-                    let to = if gap.to.is_empty() { "?" } else { &gap.to };
-                    ui.label(RichText::new(format!("{from} → {to}")).small());
-                });
-            }
-        });
+        if save_requested {
+            self.save_config(true);
+        }
+    }
+
+    fn render_logs_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_logs {
+            return;
+        }
+        egui::TopBottomPanel::bottom("log_panel")
+            .resizable(true)
+            .default_height(120.0)
+            .min_height(70.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(COLOR_CARD)
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .stroke(Stroke::new(1.0_f32, COLOR_BORDER)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.logs {
+                            let color = if line.contains("[Err]") {
+                                COLOR_RED
+                            } else if line.contains("[Daemon]") {
+                                Color32::from_rgb(196, 212, 232)
+                            } else {
+                                COLOR_MUTED
+                            };
+                            ui.label(
+                                RichText::new(line)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(color),
+                            );
+                        }
+                    });
+            });
     }
 }
 
@@ -868,92 +608,7 @@ impl eframe::App for PilouCoachApp {
         self.poll_background();
         ctx.request_repaint_after(Duration::from_millis(500));
 
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(COLOR_CARD)
-                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                    .stroke(Stroke::new(1.0_f32, COLOR_BORDER)),
-            )
-            .show(ctx, |ui| {
-                self.render_top_bar(ui);
-            });
-
-        egui::SidePanel::left("history_panel")
-            .resizable(true)
-            .default_width(210.0)
-            .min_width(170.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(COLOR_CARD)
-                    .inner_margin(egui::Margin::same(8.0))
-                    .stroke(Stroke::new(1.0_f32, COLOR_BORDER)),
-            )
-            .show(ctx, |ui| {
-                self.render_history_panel(ui);
-            });
-
-        self.render_config_window(ctx);
-
-        let s = strings(self.lang);
-        egui::TopBottomPanel::bottom("activity_panel")
-            .resizable(true)
-            .default_height(if self.show_logs { 135.0 } else { 28.0 })
-            .min_height(28.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(COLOR_CARD)
-                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                    .stroke(Stroke::new(1.0_f32, COLOR_BORDER)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let dot_color = if self.daemon_child.is_some() {
-                        COLOR_GREEN
-                    } else {
-                        COLOR_RED
-                    };
-                    ui.label(RichText::new("●").color(dot_color).size(12.0));
-                    ui.label(
-                        RichText::new(&self.activity_text)
-                            .small()
-                            .color(COLOR_TEXT),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle = if self.show_logs {
-                            s.hide_log
-                        } else {
-                            s.show_log
-                        };
-                        if ui.small_button(toggle).clicked() {
-                            self.show_logs = !self.show_logs;
-                        }
-                    });
-                });
-
-                if self.show_logs {
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &self.logs {
-                                let color = if line.contains("[Err]") {
-                                    COLOR_RED
-                                } else if line.contains("[Daemon]") {
-                                    Color32::from_rgb(196, 212, 232)
-                                } else {
-                                    COLOR_MUTED
-                                };
-                                ui.label(
-                                    RichText::new(line)
-                                        .size(11.5)
-                                        .monospace()
-                                        .color(color),
-                                );
-                            }
-                        });
-                }
-            });
+        self.render_logs_panel(ctx);
 
         egui::CentralPanel::default()
             .frame(
@@ -962,65 +617,19 @@ impl eframe::App for PilouCoachApp {
                     .inner_margin(egui::Margin::same(10.0)),
             )
             .show(ctx, |ui| {
-                let Some(pull) = self.active_pull().cloned() else {
-                    ui.label(RichText::new(s.waiting_pull).color(COLOR_MUTED));
-                    return;
-                };
-
-                let simc_ref = self
-                    .snapshot
-                    .gemini
-                    .as_ref()
-                    .and_then(|g| g.compact_payload.as_ref())
-                    .and_then(|c| c.reference.as_ref());
-                let simc_cpm = simc_ref.map(|r| r.casts_per_min);
-                let simc_actions: Vec<SpellEntry> = simc_ref
-                    .map(|r| r.top_actions.clone())
-                    .unwrap_or_default();
-
-                let is_latest = self
-                    .selected_pull_idx
-                    .map(|i| i + 1 == self.snapshot.pulls.len())
-                    .unwrap_or(true);
-                let gaps: Vec<GapEvent> = if is_latest {
-                    self.snapshot
-                        .gemini
-                        .as_ref()
-                        .and_then(|g| g.compact_payload.as_ref())
-                        .and_then(|c| c.gap_distribution.as_ref())
-                        .map(|d| d.largest.clone())
-                        .or_else(|| pull.gap_distribution.as_ref().map(|d| d.largest.clone()))
-                        .unwrap_or_default()
-                } else {
-                    pull.gap_distribution
-                        .as_ref()
-                        .map(|d| d.largest.clone())
-                        .unwrap_or_default()
-                };
-
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.render_kpis(ui, &pull, simc_cpm);
+                    self.render_header(ui);
+                    ui.add_space(6.0);
+                    self.render_summary(ui);
                     ui.add_space(8.0);
-                    self.render_coach_card(ui);
+                    self.render_actions(ui);
                     ui.add_space(8.0);
-                    self.render_spells_table(ui, &pull.spell_summary, &simc_actions);
-                    ui.add_space(8.0);
-                    self.render_top_gaps(ui, &gaps);
+                    self.render_checks(ui);
+                    ui.add_space(6.0);
+                    self.render_advanced(ui);
                 });
             });
     }
-}
-
-fn short_now_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // Display UTC+1 / local-like compact HH:MM:SS without extra chrono dep.
-    let h = ((secs / 3600) + 1) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
 }
 
 impl Drop for PilouCoachApp {
@@ -1029,9 +638,22 @@ impl Drop for PilouCoachApp {
     }
 }
 
-fn config_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
+fn check_row(ui: &mut egui::Ui, label: &str, item: &CheckItem) {
+    ui.horizontal(|ui| {
+        let (icon, color) = if item.ok {
+            ("●", COLOR_GREEN)
+        } else {
+            ("●", COLOR_RED)
+        };
+        ui.label(RichText::new(icon).size(11.0).color(color));
+        ui.label(RichText::new(label).small().strong().color(COLOR_TEXT));
+        ui.label(RichText::new(&item.detail).small().color(COLOR_MUTED));
+    });
+}
+
+fn inline_input(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.label(RichText::new(label).small().color(COLOR_MUTED));
-    ui.add(egui::TextEdit::singleline(value).desired_width(390.0));
+    ui.add(egui::TextEdit::singleline(value).desired_width(250.0));
     ui.end_row();
 }
 
@@ -1043,25 +665,15 @@ fn card_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(10.0))
 }
 
-fn kpi_card(ui: &mut egui::Ui, title: &str, value: &str, subtitle: &str, color: Color32) {
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).small().color(COLOR_MUTED));
-        ui.label(RichText::new(value).size(20.0).strong().color(color));
-        ui.label(RichText::new(subtitle).small().color(COLOR_MUTED));
-    });
-}
-
-fn advice_row(ui: &mut egui::Ui, label: &str, text: &str, color: Color32) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("{label} :")).small().strong().color(color));
-        ui.label(
-            RichText::new(if text.is_empty() { "—" } else { text })
-                .small()
-                .color(Color32::from_rgb(226, 232, 240)),
-        );
-    });
-    ui.add_space(2.0);
+fn short_now_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = ((secs / 3600) + 1) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn format_int(n: i64) -> String {

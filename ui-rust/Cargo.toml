@@ -2,7 +2,7 @@
 name = "piloucoach-ui"
 version = "0.1.0"
 edition = "2021"
-description = "Compact native desktop dashboard for PilouCoach"
+description = "Minimal daemon control window for PilouCoach"
 
 [dependencies]
 eframe = "0.29"

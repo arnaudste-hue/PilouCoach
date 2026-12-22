@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod i18n;
 mod loader;
 mod models;
 
@@ -11,9 +10,9 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 720.0])
-            .with_min_inner_size([640.0, 460.0])
-            .with_title("PilouCoach — Dashboard"),
+            .with_inner_size([460.0, 380.0])
+            .with_min_inner_size([400.0, 260.0])
+            .with_title("PilouCoach — Contrôle"),
         ..Default::default()
     };
 

@@ -1,78 +1,99 @@
-use crate::models::{
-    CoachSnapshot, DataLuaStatus, GeminiAnalysisBundle, PullRecord, SimcCacheFile,
-};
+use crate::models::{CoachSnapshot, DataLuaStatus, PullRecord};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub const ROOT_DIR: &str = r"C:\temp\PilouCoach";
+const COMMON_WOW_DIRS: &[&str] = &[
+    r"C:\Apps\World of Warcraft\_retail_",
+    r"C:\Program Files (x86)\World of Warcraft\_retail_",
+    r"D:\World of Warcraft\_retail_",
+    r"E:\World of Warcraft\_retail_",
+];
+
+const COMMON_SIMC_EXES: &[&str] = &[
+    r"C:\Apps\SimC\simc.exe",
+    r"C:\Program Files\SimulationCraft\simc.exe",
+];
 
 #[derive(Debug, Clone)]
 pub struct CoachPaths {
+    pub root: PathBuf,
     pub config_json: PathBuf,
-    pub last_pull: PathBuf,
-    pub pulls_jsonl: PathBuf,
-    pub gemini_analysis: PathBuf,
-    pub simc_cache: PathBuf,
-    pub data_lua: PathBuf,
     pub watch_coach_py: PathBuf,
+    pub last_pull: PathBuf,
+    pub ai_prompts_dir: PathBuf,
+    pub data_lua: PathBuf,
+    pub simc_profile: PathBuf,
 }
 
-impl Default for CoachPaths {
-    fn default() -> Self {
-        let root = PathBuf::from(ROOT_DIR);
+impl CoachPaths {
+    pub fn auto_detect() -> Self {
+        let root = detect_project_root();
         Self {
             config_json: root.join("daemon").join("config.json"),
-            last_pull: root.join("history").join("last_pull.json"),
-            pulls_jsonl: root.join("history").join("pulls.jsonl"),
-            gemini_analysis: root.join("history").join("gemini_analysis.json"),
-            simc_cache: root.join("daemon").join("simc_cache.json"),
-            data_lua: root.join("addon").join("PilouCoach").join("Data.lua"),
             watch_coach_py: root.join("daemon").join("watch_coach.py"),
+            last_pull: root.join("history").join("last_pull.json"),
+            ai_prompts_dir: root.join("history").join("ai_prompts"),
+            data_lua: root.join("addon").join("PilouCoach").join("Data.lua"),
+            simc_profile: root.join("pilou.simc"),
+            root,
         }
     }
+
+    pub fn resolve_relative(&self, raw: &str) -> PathBuf {
+        let p = PathBuf::from(raw.trim());
+        if p.is_absolute() {
+            p
+        } else {
+            self.root.join(p)
+        }
+    }
+}
+
+fn is_project_root(dir: &Path) -> bool {
+    dir.join("daemon").join("watch_coach.py").is_file()
+}
+
+fn detect_project_root() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors() {
+            if is_project_root(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if is_project_root(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    if let Some(parent) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        if is_project_root(parent) {
+            return parent.to_path_buf();
+        }
+    }
+    PathBuf::from(r"C:\temp\PilouCoach")
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigForm {
-    pub player: String,
+    pub web_url: String,
     pub wow_dir: String,
     pub combat_log: String,
     pub saved_vars: String,
-    pub out_data: String,
-    pub last_pull: String,
-    pub pulls_history: String,
-    pub gemini_file: String,
-    pub simc_cache: String,
     pub simc_exe: String,
     pub profile: String,
-    pub simc_json: String,
+    pub llm_endpoint: String,
+    pub llm_api_key: String,
     pub llm_model: String,
-    pub ui_lang: String,
 }
 
 impl ConfigForm {
-    pub fn from_defaults(paths: &CoachPaths) -> Self {
-        Self {
-            player: "Pilou".to_string(),
-            wow_dir: r"C:\Apps\World of Warcraft\_retail_".to_string(),
-            combat_log: r"C:\Apps\World of Warcraft\_retail_\Logs\WoWCombatLog.txt".to_string(),
-            saved_vars: r"C:\Apps\World of Warcraft\_retail_\WTF\Account\<ACCOUNT>\<REALM>\<CHARACTER>\SavedVariables\PilouCoach.lua".to_string(),
-            out_data: paths.data_lua.display().to_string(),
-            last_pull: paths.last_pull.display().to_string(),
-            pulls_history: paths.pulls_jsonl.display().to_string(),
-            gemini_file: paths.gemini_analysis.display().to_string(),
-            simc_cache: paths.simc_cache.display().to_string(),
-            simc_exe: String::new(),
-            profile: String::new(),
-            simc_json: PathBuf::from(ROOT_DIR).join("_test_out.json").display().to_string(),
-            llm_model: String::new(),
-            ui_lang: "fr".to_string(),
-        }
-    }
-
     pub fn load(paths: &CoachPaths) -> Self {
-        let mut form = Self::from_defaults(paths);
+        let mut form = Self::default();
         let Ok(raw) = read_text_utf8_bom(&paths.config_json) else {
             return form;
         };
@@ -84,44 +105,19 @@ impl ConfigForm {
         };
         let get_str = |k: &str, cur: &mut String| {
             if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
-                if !s.is_empty() || matches!(k, "simc_exe" | "profile" | "simc_json" | "llm_model") {
-                    *cur = s.to_string();
-                }
+                *cur = s.trim().to_string();
             }
         };
-        get_str("player", &mut form.player);
+        get_str("web_url", &mut form.web_url);
         get_str("wow_dir", &mut form.wow_dir);
         get_str("combat_log", &mut form.combat_log);
         get_str("saved_vars", &mut form.saved_vars);
-        get_str("out_data", &mut form.out_data);
-        get_str("last_pull", &mut form.last_pull);
-        get_str("pulls_history", &mut form.pulls_history);
-        get_str("gemini_file", &mut form.gemini_file);
-        get_str("simc_cache", &mut form.simc_cache);
         get_str("simc_exe", &mut form.simc_exe);
         get_str("profile", &mut form.profile);
-        get_str("simc_json", &mut form.simc_json);
+        get_str("llm_endpoint", &mut form.llm_endpoint);
+        get_str("llm_api_key", &mut form.llm_api_key);
         get_str("llm_model", &mut form.llm_model);
-        get_str("ui_lang", &mut form.ui_lang);
         form
-    }
-
-    pub fn apply_to_paths(&self, paths: &mut CoachPaths) {
-        if !self.out_data.trim().is_empty() {
-            paths.data_lua = PathBuf::from(self.out_data.trim());
-        }
-        if !self.last_pull.trim().is_empty() {
-            paths.last_pull = PathBuf::from(self.last_pull.trim());
-        }
-        if !self.pulls_history.trim().is_empty() {
-            paths.pulls_jsonl = PathBuf::from(self.pulls_history.trim());
-        }
-        if !self.gemini_file.trim().is_empty() {
-            paths.gemini_analysis = PathBuf::from(self.gemini_file.trim());
-        }
-        if !self.simc_cache.trim().is_empty() {
-            paths.simc_cache = PathBuf::from(self.simc_cache.trim());
-        }
     }
 
     pub fn save(&self, config_path: &Path) -> Result<(), String> {
@@ -134,23 +130,24 @@ impl ConfigForm {
             None => serde_json::Map::new(),
         };
 
+        let has_llm_endpoint = map.contains_key("llm_endpoint");
+        let has_llm_api_key = map.contains_key("llm_api_key");
         let mut set = |k: &str, v: &str| {
             map.insert(k.to_string(), serde_json::Value::String(v.trim().to_string()));
         };
-        set("player", &self.player);
+        set("web_url", &self.web_url);
         set("wow_dir", &self.wow_dir);
         set("combat_log", &self.combat_log);
         set("saved_vars", &self.saved_vars);
-        set("out_data", &self.out_data);
-        set("last_pull", &self.last_pull);
-        set("pulls_history", &self.pulls_history);
-        set("gemini_file", &self.gemini_file);
-        set("simc_cache", &self.simc_cache);
         set("simc_exe", &self.simc_exe);
         set("profile", &self.profile);
-        set("simc_json", &self.simc_json);
+        if !self.llm_endpoint.trim().is_empty() || has_llm_endpoint {
+            set("llm_endpoint", &self.llm_endpoint);
+        }
+        if !self.llm_api_key.trim().is_empty() || has_llm_api_key {
+            set("llm_api_key", &self.llm_api_key);
+        }
         set("llm_model", &self.llm_model);
-        set("ui_lang", &self.ui_lang);
 
         let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(map))
             .map_err(|e| e.to_string())?
@@ -159,6 +156,295 @@ impl ConfigForm {
             let _ = fs::create_dir_all(parent);
         }
         fs::write(config_path, serialized).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckItem {
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HealthChecks {
+    pub wow_logs: CheckItem,
+    pub saved_vars: CheckItem,
+    pub simc_exe: CheckItem,
+    pub simc_profile: CheckItem,
+    pub llm: CheckItem,
+}
+
+impl HealthChecks {
+    pub fn any_missing(&self) -> bool {
+        !(self.wow_logs.ok
+            && self.saved_vars.ok
+            && self.simc_exe.ok
+            && self.simc_profile.ok
+            && self.llm.ok)
+    }
+
+    pub fn run(paths: &CoachPaths, cfg: &ConfigForm) -> Self {
+        let wow_logs = check_wow_logs(cfg);
+        let saved_vars = check_saved_vars(cfg);
+        let simc_exe = check_simc_exe(paths, cfg);
+        let simc_profile = check_simc_profile(paths, cfg);
+        let llm = check_llm(cfg);
+
+        Self {
+            wow_logs,
+            saved_vars,
+            simc_exe,
+            simc_profile,
+            llm,
+        }
+    }
+}
+
+fn find_latest_combat_log(logs_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(logs_dir).ok()?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if lower.starts_with("wowcombatlog-") && lower.ends_with(".txt") {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                best = Some((mtime, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn check_wow_logs(cfg: &ConfigForm) -> CheckItem {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    let cl = cfg.combat_log.trim();
+    if !cl.is_empty() {
+        let p = PathBuf::from(cl);
+        if p.is_dir() {
+            candidate_dirs.push(p);
+        } else if let Some(parent) = p.parent() {
+            candidate_dirs.push(parent.to_path_buf());
+        }
+    }
+    let wd = cfg.wow_dir.trim();
+    if !wd.is_empty() {
+        candidate_dirs.push(PathBuf::from(wd).join("Logs"));
+    }
+    for common in COMMON_WOW_DIRS {
+        candidate_dirs.push(Path::new(common).join("Logs"));
+    }
+
+    for dir in candidate_dirs {
+        if let Some(latest) = find_latest_combat_log(&dir) {
+            let name = latest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("WoWCombatLog-*.txt");
+            return CheckItem {
+                ok: true,
+                detail: name.to_string(),
+            };
+        }
+        let fallback = dir.join("WoWCombatLog.txt");
+        if fallback.is_file() {
+            return CheckItem {
+                ok: true,
+                detail: "WoWCombatLog.txt".to_string(),
+            };
+        }
+    }
+
+    CheckItem {
+        ok: false,
+        detail: "WoWCombatLog-*.txt introuvable".to_string(),
+    }
+}
+
+fn scan_saved_vars_in_wow_dir(wow_dir: &Path) -> Option<PathBuf> {
+    let accounts_dir = wow_dir.join("WTF").join("Account");
+    let accounts = fs::read_dir(accounts_dir).ok()?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for acc in accounts.flatten() {
+        let acc_path = acc.path();
+        if !acc_path.is_dir() {
+            continue;
+        }
+        let Ok(realms) = fs::read_dir(acc_path) else {
+            continue;
+        };
+        for realm in realms.flatten() {
+            let realm_path = realm.path();
+            if !realm_path.is_dir() {
+                continue;
+            }
+            let Ok(chars) = fs::read_dir(realm_path) else {
+                continue;
+            };
+            for ch in chars.flatten() {
+                let sv = ch.path().join("SavedVariables").join("PilouCoach.lua");
+                if sv.is_file() {
+                    let mtime = fs::metadata(&sv)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                        best = Some((mtime, sv));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn check_saved_vars(cfg: &ConfigForm) -> CheckItem {
+    let sv = cfg.saved_vars.trim();
+    if !sv.is_empty() && !sv.contains('<') {
+        let p = PathBuf::from(sv);
+        if p.is_file() {
+            return CheckItem {
+                ok: true,
+                detail: p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("PilouCoach.lua")
+                    .to_string(),
+            };
+        }
+    }
+
+    let mut wow_dirs: Vec<PathBuf> = Vec::new();
+    if !cfg.wow_dir.trim().is_empty() {
+        wow_dirs.push(PathBuf::from(cfg.wow_dir.trim()));
+    }
+    for common in COMMON_WOW_DIRS {
+        wow_dirs.push(PathBuf::from(common));
+    }
+
+    for dir in wow_dirs {
+        if let Some(found) = scan_saved_vars_in_wow_dir(&dir) {
+            let short = found
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|ch| format!("{ch}\\PilouCoach.lua"))
+                .unwrap_or_else(|| "PilouCoach.lua".to_string());
+            return CheckItem {
+                ok: true,
+                detail: short,
+            };
+        }
+    }
+
+    CheckItem {
+        ok: false,
+        detail: "PilouCoach.lua introuvable".to_string(),
+    }
+}
+
+fn check_simc_exe(paths: &CoachPaths, cfg: &ConfigForm) -> CheckItem {
+    let configured = cfg.simc_exe.trim();
+    if !configured.is_empty() {
+        let p = paths.resolve_relative(configured);
+        if p.is_file() {
+            return CheckItem {
+                ok: true,
+                detail: p.display().to_string(),
+            };
+        }
+    }
+    for candidate in COMMON_SIMC_EXES {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return CheckItem {
+                ok: true,
+                detail: p.display().to_string(),
+            };
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let p = dir.join("simc.exe");
+            if p.is_file() {
+                return CheckItem {
+                    ok: true,
+                    detail: p.display().to_string(),
+                };
+            }
+        }
+    }
+    CheckItem {
+        ok: false,
+        detail: "simc.exe introuvable".to_string(),
+    }
+}
+
+fn check_simc_profile(paths: &CoachPaths, cfg: &ConfigForm) -> CheckItem {
+    let candidate = if !cfg.profile.trim().is_empty() {
+        paths.resolve_relative(&cfg.profile)
+    } else {
+        paths.simc_profile.clone()
+    };
+    if candidate.is_file() {
+        let name = candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pilou.simc");
+        return CheckItem {
+            ok: true,
+            detail: name.to_string(),
+        };
+    }
+    CheckItem {
+        ok: false,
+        detail: "pilou.simc introuvable".to_string(),
+    }
+}
+
+fn non_empty_env(name: &str) -> bool {
+    env::var(name).map(|v| !v.trim().is_empty()).unwrap_or(false)
+}
+
+fn check_llm(cfg: &ConfigForm) -> CheckItem {
+    for var in [
+        "GEMINI_API_KEY",
+        "PILOU_LLM_ENDPOINT",
+        "PILOU_LLM_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+    ] {
+        if non_empty_env(var) {
+            return CheckItem {
+                ok: true,
+                detail: var.to_string(),
+            };
+        }
+    }
+    if !cfg.llm_endpoint.trim().is_empty() {
+        return CheckItem {
+            ok: true,
+            detail: "config.json (endpoint)".to_string(),
+        };
+    }
+    if !cfg.llm_api_key.trim().is_empty() {
+        return CheckItem {
+            ok: true,
+            detail: "config.json (clé API)".to_string(),
+        };
+    }
+    CheckItem {
+        ok: false,
+        detail: "non configuré".to_string(),
     }
 }
 
@@ -185,9 +471,6 @@ impl FileStamp {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AllStamps {
     pub last_pull: FileStamp,
-    pub pulls_jsonl: FileStamp,
-    pub gemini_analysis: FileStamp,
-    pub simc_cache: FileStamp,
     pub data_lua: FileStamp,
 }
 
@@ -195,9 +478,6 @@ impl AllStamps {
     pub fn capture(paths: &CoachPaths) -> Self {
         Self {
             last_pull: FileStamp::from_path(&paths.last_pull),
-            pulls_jsonl: FileStamp::from_path(&paths.pulls_jsonl),
-            gemini_analysis: FileStamp::from_path(&paths.gemini_analysis),
-            simc_cache: FileStamp::from_path(&paths.simc_cache),
             data_lua: FileStamp::from_path(&paths.data_lua),
         }
     }
@@ -212,36 +492,22 @@ fn parse_data_lua_status(path: &Path) -> DataLuaStatus {
     let Ok(text) = read_text_utf8_bom(path) else {
         return DataLuaStatus {
             mode: "absent".to_string(),
-            total_items: 0,
-            unsimulated_items: 0,
         };
     };
 
-    let mut mode = "inconnu".to_string();
-    let mut total_items = 0usize;
-    let mut unsimulated_items = 0usize;
-
     for line in text.lines() {
         let trimmed = line.trim();
-        if mode == "inconnu" && trimmed.starts_with("mode = \"") {
-            if let Some(rest) = trimmed.strip_prefix("mode = \"") {
-                if let Some(end_idx) = rest.find('"') {
-                    mode = rest[..end_idx].to_string();
-                }
-            }
-        }
-        if trimmed.starts_with('[') && trimmed.contains("simulated =") {
-            total_items += 1;
-            if trimmed.contains("simulated = false") {
-                unsimulated_items += 1;
+        if let Some(rest) = trimmed.strip_prefix("mode = \"") {
+            if let Some(end_idx) = rest.find('"') {
+                return DataLuaStatus {
+                    mode: rest[..end_idx].to_string(),
+                };
             }
         }
     }
 
     DataLuaStatus {
-        mode,
-        total_items,
-        unsimulated_items,
+        mode: "inconnu".to_string(),
     }
 }
 
@@ -254,44 +520,6 @@ pub fn load_snapshot(paths: &CoachPaths) -> CoachSnapshot {
         {
             Ok(rec) => snap.last_pull = Some(rec),
             Err(e) => snap.warnings.push(format!("last_pull.json: {e}")),
-        }
-    }
-
-    if paths.pulls_jsonl.exists() {
-        match read_text_utf8_bom(&paths.pulls_jsonl) {
-            Ok(content) => {
-                for (idx, raw_line) in content.lines().enumerate() {
-                    let line = raw_line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    match serde_json::from_str::<PullRecord>(line) {
-                        Ok(rec) => snap.pulls.push(rec),
-                        Err(e) => snap
-                            .warnings
-                            .push(format!("pulls.jsonl L{}: {e}", idx + 1)),
-                    }
-                }
-            }
-            Err(e) => snap.warnings.push(e),
-        }
-    }
-
-    if paths.gemini_analysis.exists() {
-        match read_text_utf8_bom(&paths.gemini_analysis).and_then(|s| {
-            serde_json::from_str::<GeminiAnalysisBundle>(&s).map_err(|e| e.to_string())
-        }) {
-            Ok(bundle) => snap.gemini = Some(bundle),
-            Err(e) => snap.warnings.push(format!("gemini_analysis.json: {e}")),
-        }
-    }
-
-    if paths.simc_cache.exists() {
-        match read_text_utf8_bom(&paths.simc_cache)
-            .and_then(|s| serde_json::from_str::<SimcCacheFile>(&s).map_err(|e| e.to_string()))
-        {
-            Ok(cache) => snap.simc_cache = Some(cache),
-            Err(e) => snap.warnings.push(format!("simc_cache.json: {e}")),
         }
     }
 
