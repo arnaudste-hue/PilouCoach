@@ -1135,6 +1135,24 @@ def build_parser(cfg: dict[str, object]) -> argparse.ArgumentParser:
         default="both",
         help="Scenario pour --simc-build (st, aoe, both; defaut: both).",
     )
+    parser.add_argument(
+        "--request",
+        type=Path,
+        default=None,
+        help="Fichier JSON optionnel exporte par PilouCoachWeb (simc_build_request.json).",
+    )
+    parser.add_argument(
+        "--spec",
+        type=int,
+        default=None,
+        help="Spec ID optionnel pour --simc-build (ex: 266).",
+    )
+    parser.add_argument(
+        "--build-hash",
+        type=str,
+        default="",
+        help="build_hash optionnel pour --simc-build (ex: 404acfd8).",
+    )
     return parser
 
 
@@ -1151,21 +1169,41 @@ def main() -> None:
     parser = build_parser(cfg)
     args = parser.parse_args()
     if args.simc_build:
+        req_data: dict[str, Any] = {}
+        if args.request is not None and args.request.is_file():
+            try:
+                loaded_req = json.loads(args.request.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded_req, dict):
+                    req_data = loaded_req
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"[PilouCoach] Avertissement lecture --request {args.request}: {exc}")
+        elif args.request is not None:
+            print(f"[PilouCoach] Info: --request introuvable ({args.request}), repli sur SavedVariables.")
+
         wow_dir = Path(str(cfg.get("wow_dir", DEFAULT_WOW_DIR))) if isinstance(cfg, dict) else DEFAULT_WOW_DIR
         sv_path = resolve_latest_saved_vars(args.saved_vars, wow_dir)
         talents = parse_saved_variables_talents(sv_path)
-        spec_id = talents.get("spec_id")
+        req_spec = req_data.get("spec_id")
+        spec_id = (
+            args.spec
+            if args.spec is not None
+            else (int(req_spec) if isinstance(req_spec, (int, float)) and not isinstance(req_spec, bool) else talents.get("spec_id"))
+        )
+        talent_string = str(req_data.get("talent_string") or talents.get("talent_string", "") or "")
+        build_hash = str(args.build_hash or req_data.get("build_hash") or talents.get("build_hash", "") or "")
+        buffs_detected = req_data.get("buffs_detected") if isinstance(req_data.get("buffs_detected"), dict) else None
         eff_profile, _ = resolve_simc_for_pull(cfg, args.profile, spec_id)
         ref_cache_path = Path(str(cfg.get("simc_ref_cache", DEFAULT_REF_CACHE_PATH))) if isinstance(cfg, dict) else DEFAULT_REF_CACHE_PATH
         res = run_simc_build_reference(
             simc_exe=args.simc_exe,
             profile_path=eff_profile or args.profile,
             scenario=args.scenario,
-            talent_string=str(talents.get("talent_string", "") or ""),
-            build_hash=str(talents.get("build_hash", "") or ""),
+            talent_string=talent_string,
+            build_hash=build_hash,
             spec_id=int(spec_id) if isinstance(spec_id, int) else None,
             ref_cache_path=ref_cache_path,
             force_resim=args.force_resim,
+            buffs_detected=buffs_detected,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return
