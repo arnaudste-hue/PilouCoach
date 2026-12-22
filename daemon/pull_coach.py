@@ -14,7 +14,78 @@ DEFAULT_SIMC_JSON = PROJECT_ROOT / "_test_out.json"
 DEFAULT_SIMC_JSON_AOE = PROJECT_ROOT / "_test_out_aoe.json"
 DEFAULT_AI_PROMPTS_DIR = PROJECT_ROOT / "history" / "ai_prompts"
 
-AOE_TARGET_KEYWORDS = ("zone", "aoe", "cleave", "multi", "pack", "group")
+AOE_TARGET_KEYWORDS = ("zone", "aoe", "multi", "pack", "group")
+CLEAVE_TARGET_KEYWORDS = ("cleave",)
+
+KNOWN_PET_SUMMON_IDS: frozenset[int] = frozenset({
+    688,
+    104317,
+    279910,
+    193331,
+    193332,
+    455465,
+    428565,
+    428571,
+    434400,
+    1276283,
+    1276182,
+    1282502,
+    1282501,
+})
+
+KNOWN_PASSIVE_PROC_IDS: frozenset[int] = frozenset({
+    1309535,
+    1310209,
+})
+
+_PET_ACTION_NAME_TOKENS = (
+    "wild_imp",
+    "wild imp",
+    "_summon",
+    "summon_gloomhound",
+    "summon_mother_of_chaos",
+    "summon_overlord",
+    "summon_pit_lord",
+    "dominion_of_argus_",
+    "dominion of argus:",
+    "felguard:",
+    "wrathguard:",
+)
+
+_PASSIVE_PROC_NAME_TOKENS = (
+    "isolated_implosion",
+    "isolated implosion",
+    "void_eruption",
+    "void eruption",
+    "auto_attack",
+    "melee",
+)
+
+
+def classify_action_kind(
+    internal_name: str,
+    spell_name: str,
+    spell_id: int | None,
+    total_execute_time: float | None = None,
+) -> str:
+    """Classify a SimC action as cast_actif, pet_action, or proc_passif."""
+    if total_execute_time is not None and total_execute_time > 0.0:
+        return "cast_actif"
+    low_int = (internal_name or "").strip().lower()
+    low_sp = (spell_name or "").strip().lower()
+    if spell_id in KNOWN_PET_SUMMON_IDS:
+        return "pet_action"
+    if spell_id in KNOWN_PASSIVE_PROC_IDS:
+        return "proc_passif"
+    if any(tok in low_int or tok in low_sp for tok in _PET_ACTION_NAME_TOKENS):
+        return "pet_action"
+    if low_int in ("imp", "felguard", "voidwalker", "felhunter", "succubus"):
+        return "pet_action"
+    if any(tok in low_int or tok in low_sp for tok in _PASSIVE_PROC_NAME_TOKENS):
+        return "proc_passif"
+    if total_execute_time is not None and total_execute_time <= 0.0:
+        return "proc_passif"
+    return "cast_actif"
 
 
 def format_pull_type_title(mode: str) -> str:
@@ -27,10 +98,61 @@ def format_pull_type_title(mode: str) -> str:
     return "Poteau"
 
 
-def infer_scenario_hint(target: str) -> str:
+def infer_desired_targets(
+    scenario_hint: str = "st",
+    target: str = "",
+    target_breakdown: list[dict[str, object]] | None = None,
+) -> int:
+    """Detect real target count from target_breakdown or target name/scenario."""
+    if isinstance(target_breakdown, list) and target_breakdown:
+        meaningful = [
+            t
+            for t in target_breakdown
+            if isinstance(t, dict)
+            and float(t.get("damage", 0) or 0) > 0
+            and (t.get("pct") is None or float(t.get("pct", 0) or 0) >= 2.0)
+        ]
+        if len(meaningful) >= 2:
+            return min(len(meaningful), 20)
+        if len(meaningful) == 1:
+            low_t = (target or "").strip().lower()
+            if any(kw in low_t for kw in AOE_TARGET_KEYWORDS):
+                return 5
+            if any(kw in low_t for kw in CLEAVE_TARGET_KEYWORDS):
+                return 2
+            return 1
+    low = (scenario_hint or "").strip().lower()
+    low_t = (target or "").strip().lower()
+    if low == "aoe" or any(kw in low_t for kw in AOE_TARGET_KEYWORDS):
+        return 5
+    if low == "cleave" or any(kw in low_t for kw in CLEAVE_TARGET_KEYWORDS):
+        return 2
+    return 1
+
+
+def infer_scenario_hint(
+    target: str,
+    target_breakdown: list[dict[str, object]] | None = None,
+) -> str:
     lower = (target or "").strip().lower()
+    if isinstance(target_breakdown, list) and target_breakdown:
+        meaningful = [
+            t
+            for t in target_breakdown
+            if isinstance(t, dict)
+            and float(t.get("damage", 0) or 0) > 0
+            and (t.get("pct") is None or float(t.get("pct", 0) or 0) >= 2.0)
+        ]
+        if len(meaningful) >= 4:
+            return "aoe"
+        if 2 <= len(meaningful) <= 3:
+            if any(kw in lower for kw in AOE_TARGET_KEYWORDS):
+                return "aoe"
+            return "cleave"
     if not lower:
         return "unknown"
+    if any(kw in lower for kw in CLEAVE_TARGET_KEYWORDS):
+        return "cleave"
     if any(kw in lower for kw in AOE_TARGET_KEYWORDS):
         return "aoe"
     return "st"
@@ -301,7 +423,7 @@ def load_simc_reference(simc_json_path: Path | None) -> dict[str, object] | None
     minutes = fight_length / 60.0 if fight_length > 0.0 else 0.0
     total_cpm = round(exec_actions / minutes, 2) if minutes > 0.0 else 0.0
 
-    # Deduplicate by action/spell name keeping highest mean executes (class-agnostic).
+    # Deduplicate by action/spell name keeping cast_actif over passive duplicates (class-agnostic).
     best_by_name: dict[str, dict[str, object]] = {}
     stats = player.get("stats", [])
     if isinstance(stats, list) and minutes > 0.0:
@@ -317,19 +439,33 @@ def load_simc_reference(simc_json_path: Path | None) -> dict[str, object] | None
             spell_name = str(entry.get("spell_name") or internal_name or "Unknown")
             spell_id = entry.get("id")
             spell_id_int = int(spell_id) if isinstance(spell_id, (int, float)) else None
+            exec_time_mean = float((entry.get("total_execute_time") or {}).get("mean", 0.0) or 0.0)
+            action_kind = classify_action_kind(internal_name, spell_name, spell_id_int, exec_time_mean)
             prev = best_by_name.get(spell_name)
-            if prev is None or exec_mean > float(prev["casts"]):
+            should_replace = False
+            if prev is None:
+                should_replace = True
+            elif prev.get("action_kind") != "cast_actif" and action_kind == "cast_actif":
+                should_replace = True
+            elif prev.get("action_kind") == action_kind and exec_mean > float(prev["casts"]):
+                should_replace = True
+            if should_replace:
                 best_by_name[spell_name] = {
                     "id": spell_id_int,
                     "name": spell_name,
                     "casts": round(exec_mean, 2),
                     "casts_per_min": round(exec_mean / minutes, 2),
+                    "action_kind": action_kind,
                 }
 
     top_actions = sorted(
         best_by_name.values(),
-        key=lambda row: (-float(row["casts_per_min"]), str(row["name"])),
-    )[:8]
+        key=lambda row: (
+            0 if row.get("action_kind") == "cast_actif" else 1,
+            -float(row["casts_per_min"]),
+            str(row["name"]),
+        ),
+    )[:16]
 
     return {
         "source": "simc",
@@ -496,6 +632,64 @@ def resolve_simc_profile_for_spec(
     return candidate if candidate.exists() else None
 
 
+def compute_duration_bucket(duration_s: float) -> str:
+    """Classify pull/sim duration into a canonical bucket."""
+    dur = max(0.0, float(duration_s or 0.0))
+    if dur < 60.0:
+        return "0-60s"
+    if dur < 90.0:
+        return "60-90s"
+    if dur < 120.0:
+        return "90-120s"
+    if dur < 180.0:
+        return "120-180s"
+    if dur < 360.0:
+        return "180-360s"
+    return "360s+"
+
+
+def _is_sample_token(value: str) -> bool:
+    low = (value or "").strip().lower()
+    return low.startswith("demo-") or "sample" in low
+
+
+def _evaluate_ref_alignment(
+    *,
+    pull_scenario: str,
+    pull_targets: int | None,
+    pull_duration_s: float | None,
+    pull_duration_bucket: str,
+    pull_buffs_mode: str,
+    pull_gear_hash: str,
+    ref_scenario: str,
+    ref_targets: int | None,
+    ref_fight_length_s: float,
+    ref_duration_bucket: str,
+    ref_buffs_mode: str,
+    ref_gear_hash: str,
+    is_build_matched: bool,
+) -> tuple[str, list[str]]:
+    reasons: list[str] = []
+    if not is_build_matched:
+        reasons.append("build_mismatch")
+    if pull_scenario and ref_scenario and pull_scenario != ref_scenario:
+        reasons.append("scenario_mismatch")
+    if pull_targets is not None and ref_targets is not None and int(pull_targets) != int(ref_targets):
+        reasons.append("targets_mismatch")
+    if pull_duration_s is not None and pull_duration_s > 0 and ref_fight_length_s > 0:
+        if abs(pull_duration_s - ref_fight_length_s) > 30.0 and pull_duration_bucket != ref_duration_bucket:
+            reasons.append("duration_mismatch")
+    elif pull_duration_bucket and ref_duration_bucket and pull_duration_bucket != ref_duration_bucket:
+        reasons.append("duration_mismatch")
+    norm_pull_b = "raidbuff" if pull_buffs_mode in ("buffed", "raidbuff") else "nobuff"
+    norm_ref_b = "raidbuff" if ref_buffs_mode in ("buffed", "raidbuff") else "nobuff"
+    if pull_buffs_mode and ref_buffs_mode and norm_pull_b != norm_ref_b:
+        reasons.append("buffs_mismatch")
+    if pull_gear_hash and ref_gear_hash and pull_gear_hash.lower() != ref_gear_hash.lower():
+        reasons.append("gear_mismatch")
+    return ("exact" if not reasons else "fallback"), reasons
+
+
 def resolve_simc_reference_for_pull(
     scenario_hint: str,
     build_hash: str = "",
@@ -503,62 +697,223 @@ def resolve_simc_reference_for_pull(
     simc_json_st: Path | None = None,
     simc_json_aoe: Path | None = None,
     buff_sig: str = "nobuff",
+    *,
+    desired_targets: int | None = None,
+    duration_s: float | None = None,
+    gear_hash: str = "",
+    buffs_mode: str = "",
 ) -> tuple[dict[str, object] | None, dict[str, object]]:
-    """Select best SimC reference: build+buff-specific cache first, then generic AoE/ST report."""
-    scen = "aoe" if (scenario_hint or "").strip().lower() == "aoe" else "st"
+    """Select best SimC reference: exact composite match first, then build fallback, then generic."""
+    raw_scen = (scenario_hint or "").strip().lower()
+    scen = "aoe" if raw_scen == "aoe" else ("cleave" if raw_scen == "cleave" else "st")
     clean_hash = (build_hash or "").strip().lower()
     clean_buff = (buff_sig or "nobuff").strip().lower()
-    cache_key = f"{clean_hash}:{scen}" if clean_buff in ("", "nobuff") else f"{clean_hash}:{scen}:{clean_buff}"
+    eff_buffs_mode = (buffs_mode or ("nobuff" if clean_buff in ("", "nobuff") else "raidbuff")).strip().lower()
+    if eff_buffs_mode == "buffed":
+        eff_buffs_mode = "raidbuff"
+    pull_duration_bucket = compute_duration_bucket(duration_s) if (duration_s is not None and duration_s > 0) else ""
+    clean_gear = (gear_hash or "").strip().lower()
+
+    legacy_key = f"{clean_hash}:{scen}" if clean_buff in ("", "nobuff") else f"{clean_hash}:{scen}:{clean_buff}"
+    composite_key = (
+        f"{clean_hash}:{clean_gear or 'nogear'}:{scen}:t{desired_targets if desired_targets is not None else (5 if scen == 'aoe' else 2 if scen == 'cleave' else 1)}:{eff_buffs_mode}:{pull_duration_bucket or '180-360s'}"
+        if (clean_hash and (clean_gear or desired_targets is not None or pull_duration_bucket))
+        else legacy_key
+    )
     meta: dict[str, object] = {
+        "build_ref_key": composite_key if clean_hash else f"generic:{scen}",
         "build_hash": clean_hash or "generic",
+        "gear_hash": clean_gear,
         "fight_style": "",
         "desired_targets": None,
         "scenario": scen,
         "buff_sig": clean_buff or "nobuff",
+        "buffs_mode": eff_buffs_mode,
+        "duration_bucket": pull_duration_bucket,
         "buffs_options": [],
-        "source": "generic_simc",
+        "source": "missing",
+        "simc_ref_meta": "missing",
+        "ref_matched": "pending",
+        "mismatch_reasons": [],
+        "is_build_matched": False,
+        "is_fallback_sample": False,
         "json_path": "",
     }
 
-    # 1. Try build-specific cache (build_hash, scenario, buff_sig)
+    def _hydrate_entry(entry: dict[str, object], fallback_key: str) -> tuple[dict[str, object], dict[str, object]] | None:
+        json_path_raw = entry.get("json_path")
+        if not isinstance(json_path_raw, str) or not json_path_raw:
+            return None
+        p = Path(json_path_raw)
+        if not p.exists():
+            return None
+        ref = load_simc_reference(p)
+        if ref is None:
+            return None
+        entry_hash = str(entry.get("build_hash") or clean_hash).strip().lower()
+        is_sample = (
+            bool(entry.get("is_fallback_sample", False))
+            or _is_sample_token(entry_hash)
+            or _is_sample_token(str(ref.get("profile_source", "")))
+        )
+        is_matched = (entry_hash == clean_hash) and (entry_hash != "generic") and (not is_sample)
+        ref_meta_str = "build_simc" if is_matched else "generic_simc"
+        fight_len = float(ref.get("fight_length_s", 0.0) or 0.0)
+        entry_scen = str(entry.get("scenario", scen) or scen).strip().lower()
+        entry_targets_raw = ref.get("desired_targets", entry.get("desired_targets"))
+        entry_targets = int(entry_targets_raw) if isinstance(entry_targets_raw, (int, float)) else None
+        entry_buff_sig = str(entry.get("buff_sig", clean_buff) or "nobuff").strip().lower()
+        raw_entry_bmode = str(entry.get("buffs_mode") or ("nobuff" if entry_buff_sig in ("", "nobuff") else "raidbuff")).strip().lower()
+        entry_buffs_mode = "raidbuff" if raw_entry_bmode in ("buffed", "raidbuff") else "nobuff"
+        entry_dur_bucket = str(entry.get("duration_bucket") or compute_duration_bucket(fight_len))
+        entry_gear = str(entry.get("gear_hash", "") or "")
+        entry_talent_str = str(entry.get("talent_string", "") or "")
+
+        ref_matched, mismatch_reasons = _evaluate_ref_alignment(
+            pull_scenario=scen,
+            pull_targets=desired_targets,
+            pull_duration_s=duration_s,
+            pull_duration_bucket=pull_duration_bucket,
+            pull_buffs_mode=eff_buffs_mode,
+            pull_gear_hash=clean_gear,
+            ref_scenario=entry_scen,
+            ref_targets=entry_targets,
+            ref_fight_length_s=fight_len,
+            ref_duration_bucket=entry_dur_bucket,
+            ref_buffs_mode=entry_buffs_mode,
+            ref_gear_hash=entry_gear,
+            is_build_matched=is_matched,
+        )
+
+        out_meta = dict(meta)
+        out_meta["source"] = ref_meta_str
+        out_meta["simc_ref_meta"] = ref_meta_str
+        out_meta["ref_matched"] = ref_matched
+        out_meta["mismatch_reasons"] = mismatch_reasons
+        out_meta["is_build_matched"] = is_matched
+        out_meta["is_fallback_sample"] = is_sample
+        out_meta["build_ref_key"] = str(entry.get("build_ref_key") or fallback_key)
+        out_meta["build_hash"] = entry_hash
+        out_meta["gear_hash"] = entry_gear
+        out_meta["spec_id"] = entry.get("spec_id")
+        out_meta["talent_string"] = entry_talent_str
+        out_meta["scenario"] = entry_scen
+        out_meta["fight_style"] = str(ref.get("fight_style", "") or entry.get("fight_style", ""))
+        out_meta["desired_targets"] = entry_targets
+        out_meta["fight_length_s"] = fight_len
+        out_meta["buff_sig"] = entry_buff_sig
+        out_meta["buffs_mode"] = entry_buffs_mode
+        out_meta["duration_bucket"] = entry_dur_bucket
+        out_meta["buffs_detected"] = entry.get("buffs_detected")
+        out_meta["buffs_options"] = entry.get("buffs_options", [])
+        out_meta["json_path"] = str(p)
+
+        ref["ref_source"] = ref_meta_str
+        ref["simc_ref_meta"] = ref_meta_str
+        ref["ref_matched"] = ref_matched
+        ref["mismatch_reasons"] = mismatch_reasons
+        ref["build_ref_key"] = out_meta["build_ref_key"]
+        ref["build_hash"] = entry_hash
+        ref["gear_hash"] = entry_gear
+        ref["talent_string"] = entry_talent_str
+        ref["scenario"] = entry_scen
+        ref["buffs_mode"] = entry_buffs_mode
+        ref["duration_bucket"] = entry_dur_bucket
+        ref["is_build_matched"] = is_matched
+        ref["is_fallback_sample"] = is_sample
+        return ref, out_meta
+
+    # 1. Try build-specific cache (exact composite key -> structural exact -> legacy/build fallback)
     if clean_hash and ref_cache_path and ref_cache_path.exists():
         try:
             raw_cache = json.loads(ref_cache_path.read_text(encoding="utf-8-sig"))
             entries = raw_cache.get("entries", {}) if isinstance(raw_cache, dict) else {}
             if isinstance(entries, dict):
-                entry = entries.get(cache_key)
-                if isinstance(entry, dict) and isinstance(entry.get("json_path"), str):
-                    p = Path(entry["json_path"])
-                    if p.exists():
-                        ref = load_simc_reference(p)
-                        if ref is not None:
-                            meta["source"] = "build_simc"
-                            meta["build_hash"] = clean_hash
-                            meta["fight_style"] = str(ref.get("fight_style", "") or entry.get("fight_style", ""))
-                            meta["desired_targets"] = ref.get("desired_targets", entry.get("desired_targets"))
-                            meta["buff_sig"] = str(entry.get("buff_sig", clean_buff))
-                            meta["buffs_detected"] = entry.get("buffs_detected")
-                            meta["buffs_options"] = entry.get("buffs_options", [])
-                            meta["json_path"] = str(p)
-                            ref["ref_source"] = "build_simc"
-                            ref["build_hash"] = clean_hash
-                            return ref, meta
+                # 1a. Exact composite key hit
+                if composite_key in entries and isinstance(entries[composite_key], dict):
+                    hydrated = _hydrate_entry(entries[composite_key], composite_key)
+                    if hydrated is not None:
+                        return hydrated
+
+                # 1b. Scan all entries for same build_hash and rank by alignment
+                ranked: list[tuple[int, int, str, dict[str, object], dict[str, object]]] = []
+                for k, entry in entries.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    ehash = str(entry.get("build_hash", "") or "").strip().lower()
+                    if ehash != clean_hash:
+                        continue
+                    hydrated = _hydrate_entry(entry, k)
+                    if hydrated is None:
+                        continue
+                    ref_obj, meta_obj = hydrated
+                    reasons = meta_obj.get("mismatch_reasons") if isinstance(meta_obj.get("mismatch_reasons"), list) else []
+                    exact_rank = 0 if meta_obj.get("ref_matched") == "exact" else 1
+                    # Prefer fewer mismatches, and legacy exact scenario key over cross-scenario
+                    scen_penalty = 0 if meta_obj.get("scenario") == scen else 10
+                    score = len(reasons) + scen_penalty
+                    ranked.append((exact_rank, score, str(entry.get("updated_at", "")), ref_obj, meta_obj))
+                if ranked:
+                    ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+                    # If tied on (exact_rank, score), pick newest updated_at
+                    best_rank, best_score = ranked[0][0], ranked[0][1]
+                    top_pool = [r for r in ranked if r[0] == best_rank and r[1] == best_score]
+                    chosen = max(top_pool, key=lambda item: item[2])
+                    return chosen[3], chosen[4]
         except (OSError, json.JSONDecodeError):
             pass
 
     # 2. Fallback to generic AoE/ST report
     aoe_path = simc_json_aoe if simc_json_aoe is not None else DEFAULT_SIMC_JSON_AOE
     st_path = simc_json_st if simc_json_st is not None else DEFAULT_SIMC_JSON
-    candidate = aoe_path if (scen == "aoe" and aoe_path and aoe_path.exists()) else st_path
+    candidate = aoe_path if (scen in ("aoe", "cleave") and aoe_path and aoe_path.exists()) else st_path
     if candidate and candidate.exists():
         ref = load_simc_reference(candidate)
         if ref is not None:
+            is_sample = _is_sample_token(str(ref.get("profile_source", "")))
+            fight_len = float(ref.get("fight_length_s", 0.0) or 0.0)
+            dur_bucket = compute_duration_bucket(fight_len)
+            ref_targets_raw = ref.get("desired_targets")
+            ref_targets = int(ref_targets_raw) if isinstance(ref_targets_raw, (int, float)) else None
+            ref_scen = "aoe" if (ref_targets is not None and ref_targets >= 3) else "st"
+            _, mismatch_reasons = _evaluate_ref_alignment(
+                pull_scenario=scen,
+                pull_targets=desired_targets,
+                pull_duration_s=duration_s,
+                pull_duration_bucket=pull_duration_bucket,
+                pull_buffs_mode=eff_buffs_mode,
+                pull_gear_hash=clean_gear,
+                ref_scenario=ref_scen,
+                ref_targets=ref_targets,
+                ref_fight_length_s=fight_len,
+                ref_duration_bucket=dur_bucket,
+                ref_buffs_mode="nobuff",
+                ref_gear_hash="",
+                is_build_matched=False,
+            )
             meta["source"] = "generic_simc"
+            meta["simc_ref_meta"] = "generic_simc"
+            meta["ref_matched"] = "fallback"
+            meta["mismatch_reasons"] = mismatch_reasons
+            meta["is_build_matched"] = False
+            meta["is_fallback_sample"] = is_sample
+            meta["build_ref_key"] = f"generic:{scen}"
             meta["fight_style"] = str(ref.get("fight_style", "") or "")
-            meta["desired_targets"] = ref.get("desired_targets")
+            meta["desired_targets"] = ref_targets
+            meta["fight_length_s"] = fight_len
+            meta["duration_bucket"] = dur_bucket
             meta["json_path"] = str(candidate)
             ref["ref_source"] = "generic_simc"
+            ref["simc_ref_meta"] = "generic_simc"
+            ref["ref_matched"] = "fallback"
+            ref["mismatch_reasons"] = mismatch_reasons
+            ref["build_ref_key"] = meta["build_ref_key"]
             ref["build_hash"] = "generic"
+            ref["gear_hash"] = ""
+            ref["buffs_mode"] = eff_buffs_mode
+            ref["duration_bucket"] = dur_bucket
+            ref["is_build_matched"] = False
+            ref["is_fallback_sample"] = is_sample
             return ref, meta
 
     return None, meta
@@ -568,8 +923,14 @@ def compute_deltas_cpm(
     spell_summary: list[dict[str, object]],
     simc_ref: dict[str, object] | None,
     talent_spell_ids: list[int] | None = None,
+    pull_talent_string: str = "",
 ) -> list[dict[str, object]]:
-    """Pre-compute CPM deltas between pull spells and SimC reference, tagging not_talented spells."""
+    """Pre-compute CPM deltas between pull spells and SimC reference.
+
+    Passive procs and pet summons are classified as proc_passif / pet_action and never
+    tagged as false not_talented errors. When the SimC reference uses the exact same
+    talent_string as the pull, active SimC casts are never falsely tagged not_talented.
+    """
     if not isinstance(simc_ref, dict):
         return []
     top_actions = simc_ref.get("top_actions")
@@ -581,6 +942,10 @@ def compute_deltas_cpm(
         for sid in talent_spell_ids:
             if isinstance(sid, (int, float)) and int(sid) > 0:
                 talented_set.add(int(sid))
+
+    clean_pull_ts = (pull_talent_string or "").strip()
+    clean_ref_ts = str(simc_ref.get("talent_string", "") or "").strip()
+    same_talent_string = bool(clean_pull_ts and clean_ref_ts and clean_pull_ts == clean_ref_ts)
 
     pull_by_id: dict[int, dict[str, object]] = {}
     pull_by_name: dict[str, dict[str, object]] = {}
@@ -606,6 +971,7 @@ def compute_deltas_cpm(
         aname = str(act.get("name", "") or "").strip()
         aname_low = aname.lower()
         ref_cpm = float(act.get("casts_per_min", 0.0) or 0.0)
+        action_kind = str(act.get("action_kind") or classify_action_kind("", aname, aid, None))
 
         matched = pull_by_id.get(aid) if aid is not None else None
         if matched is None and aname_low:
@@ -614,7 +980,15 @@ def compute_deltas_cpm(
         pull_cpm = float(matched.get("casts_per_min", 0.0) or 0.0) if matched else 0.0
         delta = round(pull_cpm - ref_cpm, 2)
 
-        if matched is None and aid is not None and talented_set and aid not in talented_set:
+        if action_kind in ("proc_passif", "pet_action") and matched is None:
+            status = action_kind
+        elif (
+            matched is None
+            and aid is not None
+            and talented_set
+            and aid not in talented_set
+            and not same_talent_string
+        ):
             status = "not_talented"
         elif matched is None and ref_cpm > 0.0:
             status = "missing"
@@ -633,6 +1007,7 @@ def compute_deltas_cpm(
                 "ref_cpm": round(ref_cpm, 2),
                 "delta_cpm": delta,
                 "status": status,
+                "action_kind": action_kind,
             }
         )
         if aid is not None:
@@ -701,16 +1076,21 @@ def build_timeline_comparison(
 
     deltas: list[dict[str, object]] = []
 
-    # Scenario mismatch check (ST vs AoE)
+    # Scenario, target count, and duration mismatch checks
     if isinstance(simc_ref_meta, dict):
         dt = simc_ref_meta.get("desired_targets")
+        pull_targets = infer_desired_targets(
+            scenario_hint,
+            str(pull.get("target", "")),
+            pull.get("target_breakdown") if isinstance(pull.get("target_breakdown"), list) else None,
+        )
         if scenario_hint == "aoe" and isinstance(dt, (int, float)) and int(dt) == 1:
             deltas.append(
                 {
                     "type": "scenario_mismatch",
                     "at_s": 0.0,
                     "delta_s": 0.0,
-                    "detail": "Pull AoE compare a une reference SimC monocible (desired_targets=1).",
+                    "detail": f"Pull AoE ({pull_targets} cibles) compare a une reference SimC monocible (desired_targets=1).",
                 }
             )
         elif scenario_hint == "st" and isinstance(dt, (int, float)) and int(dt) >= 3:
@@ -720,6 +1100,25 @@ def build_timeline_comparison(
                     "at_s": 0.0,
                     "delta_s": 0.0,
                     "detail": f"Pull monocible compare a une reference SimC AoE (desired_targets={int(dt)}).",
+                }
+            )
+        elif isinstance(dt, (int, float)) and int(dt) != pull_targets:
+            deltas.append(
+                {
+                    "type": "targets_mismatch",
+                    "at_s": 0.0,
+                    "delta_s": 0.0,
+                    "detail": f"Nombre de cibles different : pull={pull_targets} vs SimC={int(dt)}.",
+                }
+            )
+        ref_len = float(simc_ref.get("fight_length_s", 0.0) or 0.0) if isinstance(simc_ref, dict) else 0.0
+        if duration_s > 0.0 and ref_len > 0.0 and abs(duration_s - ref_len) > 30.0:
+            deltas.append(
+                {
+                    "type": "duration_mismatch",
+                    "at_s": 0.0,
+                    "delta_s": round(duration_s - ref_len, 1),
+                    "detail": f"Duree differente : pull={duration_s:.1f}s vs SimC={ref_len:.1f}s.",
                 }
             )
 
@@ -808,7 +1207,9 @@ def analyze_pull_record(
     char_name = str(pull.get("char_name") or str(pull.get("player", "")).split("-", 1)[0]).strip()
     raw_spec_id = pull.get("spec_id")
     spec_id: int | None = int(raw_spec_id) if isinstance(raw_spec_id, (int, float)) and not isinstance(raw_spec_id, bool) else None
-    scenario_hint = str(pull.get("scenario_hint") or infer_scenario_hint(target))
+    target_breakdown = pull.get("target_breakdown") if isinstance(pull.get("target_breakdown"), list) else []
+    scenario_hint = str(pull.get("scenario_hint") or infer_scenario_hint(target, target_breakdown))
+    pull_desired_targets = infer_desired_targets(scenario_hint, target, target_breakdown)
     talent_string = str(pull.get("talent_string", "") or "")
     build_hash = str(pull.get("build_hash", "") or "")
     raw_talent_ids = pull.get("talent_spell_ids")
@@ -869,14 +1270,73 @@ def analyze_pull_record(
             "top_actions": _extract_pull_spell_summary(ref_pull)[:8],
         }
 
-    deltas_cpm = compute_deltas_cpm(spell_summary, simc_ref if simc_enabled else None, talent_spell_ids)
+    deltas_cpm = compute_deltas_cpm(
+        spell_summary,
+        simc_ref if simc_enabled else None,
+        talent_spell_ids,
+        pull_talent_string=talent_string,
+    )
     effective_ref_meta = simc_ref_meta if isinstance(simc_ref_meta, dict) else {
+        "build_ref_key": str((simc_ref or {}).get("build_ref_key", "")) if isinstance(simc_ref, dict) else "",
         "build_hash": str((simc_ref or {}).get("build_hash", "generic")) if isinstance(simc_ref, dict) else "generic",
+        "gear_hash": str((simc_ref or {}).get("gear_hash", "")) if isinstance(simc_ref, dict) else "",
         "fight_style": str((simc_ref or {}).get("fight_style", "")) if isinstance(simc_ref, dict) else "",
         "desired_targets": (simc_ref or {}).get("desired_targets") if isinstance(simc_ref, dict) else None,
         "scenario": scenario_hint,
-        "source": str((simc_ref or {}).get("ref_source", "generic_simc")) if isinstance(simc_ref, dict) else "none",
+        "buffs_mode": str((simc_ref or {}).get("buffs_mode", "nobuff")) if isinstance(simc_ref, dict) else "nobuff",
+        "duration_bucket": str((simc_ref or {}).get("duration_bucket", compute_duration_bucket(duration))) if isinstance(simc_ref, dict) else compute_duration_bucket(duration),
+        "source": str((simc_ref or {}).get("ref_source", "generic_simc")) if isinstance(simc_ref, dict) else "missing",
+        "simc_ref_meta": str((simc_ref or {}).get("simc_ref_meta", (simc_ref or {}).get("ref_source", "generic_simc"))) if isinstance(simc_ref, dict) else "missing",
+        "is_build_matched": bool((simc_ref or {}).get("is_build_matched", False)) if isinstance(simc_ref, dict) else False,
+        "is_fallback_sample": bool((simc_ref or {}).get("is_fallback_sample", False)) if isinstance(simc_ref, dict) else False,
     }
+
+    raw_source = str(effective_ref_meta.get("simc_ref_meta") or effective_ref_meta.get("source") or "missing")
+    if not simc_enabled or simc_ref is None:
+        simc_ref_meta_str = "missing"
+    elif raw_source == "build_simc":
+        simc_ref_meta_str = "build_simc"
+    elif raw_source == "generic_simc":
+        simc_ref_meta_str = "generic_simc"
+    else:
+        simc_ref_meta_str = "missing"
+
+    ref_build_hash = str(effective_ref_meta.get("build_hash", "") or "").strip().lower()
+    pull_build_hash_low = build_hash.strip().lower()
+    is_fallback_sample = bool(
+        effective_ref_meta.get("is_fallback_sample", False)
+        or _is_sample_token(ref_build_hash)
+        or _is_sample_token(str((simc_ref or {}).get("profile_source", "")))
+    )
+    if simc_enabled and simc_ref is not None and not is_fallback_sample:
+        if "is_build_matched" in effective_ref_meta:
+            is_build_matched = bool(effective_ref_meta["is_build_matched"])
+        elif pull_build_hash_low and ref_build_hash and ref_build_hash != "generic":
+            is_build_matched = pull_build_hash_low == ref_build_hash
+        else:
+            is_build_matched = simc_ref_meta_str == "build_simc"
+    else:
+        is_build_matched = False
+
+    # Strict contract: never emit a fake % delta when build is not matched or ref is a sample.
+    if not is_build_matched or is_fallback_sample:
+        sim_delta = None
+
+    gear_hash = str(effective_ref_meta.get("gear_hash", "") or "")
+    fight_style = str(effective_ref_meta.get("fight_style", "") or (simc_ref or {}).get("fight_style", "") or "")
+    buffs_mode = str(effective_ref_meta.get("buffs_mode", "nobuff") or "nobuff")
+    duration_bucket = str(effective_ref_meta.get("duration_bucket") or compute_duration_bucket(duration))
+    build_ref_key = str(effective_ref_meta.get("build_ref_key", "") or "")
+    ref_matched = str(
+        effective_ref_meta.get("ref_matched")
+        or ("pending" if (not simc_enabled or simc_ref is None) else ("exact" if is_build_matched and not is_fallback_sample else "fallback"))
+    )
+    mismatch_reasons = (
+        list(effective_ref_meta.get("mismatch_reasons", []))
+        if isinstance(effective_ref_meta.get("mismatch_reasons"), list)
+        else []
+    )
+
     timeline_comparison = build_timeline_comparison(
         pull=pull,
         simc_ref=simc_ref if simc_enabled else None,
@@ -892,12 +1352,24 @@ def analyze_pull_record(
         "mode": mode,
         "char_name": char_name,
         "spec_id": spec_id,
+        "build_hash": build_hash,
+        "gear_hash": gear_hash,
+        "fight_style": fight_style,
+        "buffs_mode": buffs_mode,
+        "duration_bucket": duration_bucket,
+        "build_ref_key": build_ref_key,
+        "ref_matched": ref_matched,
+        "mismatch_reasons": mismatch_reasons,
+        "desired_targets": pull_desired_targets,
+        "is_build_matched": is_build_matched,
+        "is_fallback_sample": is_fallback_sample,
         "target": target,
         "scenario_hint": scenario_hint,
-        "target_breakdown": pull.get("target_breakdown", []),
+        "target_breakdown": target_breakdown,
         "buffs_detected": pull.get("buffs_detected"),
         "talent_info": talent_info,
-        "simc_ref_meta": effective_ref_meta,
+        "simc_ref_meta": simc_ref_meta_str,
+        "simc_ref_details": effective_ref_meta,
         "ended_at": ended_at,
         "duration_s": duration,
         "dps": dps,
@@ -962,12 +1434,24 @@ def build_llm_payload(analysis: dict[str, object]) -> dict[str, object]:
         "pull_type": format_pull_type_title(mode_str),
         "char_name": analysis.get("char_name", ""),
         "spec_id": analysis.get("spec_id"),
+        "build_hash": analysis.get("build_hash", ""),
+        "gear_hash": analysis.get("gear_hash", ""),
+        "fight_style": analysis.get("fight_style", ""),
+        "buffs_mode": analysis.get("buffs_mode", "nobuff"),
+        "duration_bucket": analysis.get("duration_bucket", ""),
+        "build_ref_key": analysis.get("build_ref_key", ""),
+        "ref_matched": analysis.get("ref_matched", "pending"),
+        "mismatch_reasons": analysis.get("mismatch_reasons", []),
+        "desired_targets": analysis.get("desired_targets", 1),
+        "is_build_matched": bool(analysis.get("is_build_matched", False)),
+        "is_fallback_sample": bool(analysis.get("is_fallback_sample", False)),
         "target": target_str,
         "scenario_hint": analysis.get("scenario_hint") or infer_scenario_hint(target_str),
         "target_breakdown": analysis.get("target_breakdown", []),
         "buffs_detected": analysis.get("buffs_detected"),
         "talent_info": compact_talent,
-        "simc_ref_meta": analysis.get("simc_ref_meta"),
+        "simc_ref_meta": analysis.get("simc_ref_meta", "missing"),
+        "simc_ref_details": analysis.get("simc_ref_details"),
         "duration_s": analysis.get("duration_s", 0.0),
         "dps": analysis.get("dps", 0.0),
         "ref_delta": analysis.get("ref_delta"),
@@ -1020,8 +1504,14 @@ def format_coach_summary(analysis: dict[str, object]) -> str:
         deltas_parts.append("réf.: aucun pull comparable")
 
     sim_delta = analysis.get("sim_delta")
+    is_build_matched = bool(analysis.get("is_build_matched", False))
+    is_fallback_sample = bool(analysis.get("is_fallback_sample", False))
     if not bool(analysis.get("simc_enabled", True)):
         deltas_parts.append("sim: désactivé (analyse rotation/trous)")
+    elif is_fallback_sample:
+        deltas_parts.append("sim: N/A (fallback sample)")
+    elif not is_build_matched:
+        deltas_parts.append("sim: N/A (build non aligné)")
     elif isinstance(sim_delta, dict) and sim_delta.get("dps_pct") is not None:
         spct = float(sim_delta["dps_pct"])
         sdps = float(sim_delta["sim_dps"])

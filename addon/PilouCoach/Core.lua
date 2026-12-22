@@ -304,8 +304,20 @@ local dummyCombat = {
     lastEndClock = "",
 }
 
-local function SyncLogState(announce)
-    local current = LoggingCombat and LoggingCombat() or false
+local function SyncLogState(announce, forcedState)
+    if not LoggingCombat then
+        return false
+    end
+    local raw = forcedState
+    if raw == nil then
+        raw = LoggingCombat()
+    end
+    -- LoggingCombat() peut retourner nil pendant une transition ou un rate-limit :
+    -- ne pas l'interpreter comme false pour eviter le bagottement ON/OFF.
+    if raw == nil then
+        return false
+    end
+    local current = raw and true or false
     if current == logState.active then
         return false
     end
@@ -342,8 +354,10 @@ local function SetLoggingCombat(enabled, announce)
     if not LoggingCombat then
         return
     end
-    LoggingCombat(enabled)
-    SyncLogState(announce)
+    local result = LoggingCombat(enabled)
+    if result ~= nil then
+        SyncLogState(announce, result)
+    end
 end
 
 local function ApplyFlatBackdrop(widget, bgR, bgG, bgB, bgA, borderR, borderG, borderB, borderA)
@@ -547,7 +561,8 @@ local function BuildMiniUI()
         if not LoggingCombat then
             return
         end
-        local active = LoggingCombat()
+        local current = LoggingCombat()
+        local active = (current ~= nil) and current or logState.active
         SetLoggingCombat(not active, true)
         UpdateMiniUI()
     end)
@@ -730,8 +745,9 @@ end
 
 local function CheckDummyTarget()
     local isDummy = IsTargetDummy()
-    if isDummy then
-        if LoggingCombat and not LoggingCombat() then
+    if isDummy and LoggingCombat then
+        local current = LoggingCombat()
+        if current == false or (current == nil and not logState.active) then
             SetLoggingCombat(true, false)
             print(string.format(L("auto_log"), logState.startedClock ~= "" and logState.startedClock or FormatClock()))
         end
@@ -750,9 +766,12 @@ local function StartDummyTimer(targetName)
     dummyCombat.startClock = nowClock
     dummyCombat.target = targetName or ""
 
-    if LoggingCombat and not LoggingCombat() then
-        SetLoggingCombat(true, false)
-        print(string.format(L("auto_log"), logState.startedClock ~= "" and logState.startedClock or nowClock))
+    if LoggingCombat then
+        local current = LoggingCombat()
+        if current == false or (current == nil and not logState.active) then
+            SetLoggingCombat(true, false)
+            print(string.format(L("auto_log"), logState.startedClock ~= "" and logState.startedClock or nowClock))
+        end
     end
     print(string.format(L("dummy_start_msg"), nowClock, dummyCombat.target ~= "" and dummyCombat.target or "?"))
     UpdateMiniUI()
@@ -906,7 +925,9 @@ SlashCmdList.PILOUCOACH = function(msg)
         print(string.format(L("scan_reload"), count))
     elseif cmd == "log" then
         if LoggingCombat then
-            SetLoggingCombat(not LoggingCombat(), true)
+            local current = LoggingCombat()
+            local active = (current ~= nil) and current or logState.active
+            SetLoggingCombat(not active, true)
             UpdateMiniUI()
         end
     elseif cmd == "lang" and rest ~= "" then

@@ -9,6 +9,8 @@
 # Local config & runtime data (may contain personal WoW paths/account names)
 daemon/config.json
 daemon/simc_cache.json
+daemon/simc_ref_cache.json
+daemon/simc_build_request.json
 daemon/llm_coach_cache.json
 history/
 addon/PilouCoach/Data.lua

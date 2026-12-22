@@ -29,6 +29,7 @@ from pull_coach import (
     format_coach_summary,
     format_compact_debrief,
     format_pull_type_title,
+    infer_desired_targets,
     infer_scenario_hint,
     load_pulls_jsonl,
     load_simc_reference,
@@ -39,7 +40,10 @@ from pull_coach import (
 from simc_runner import (
     DEFAULT_CACHE_PATH,
     DEFAULT_MAX_PROFILESETS,
+    DEFAULT_REF_EXPORT_PATH,
     compute_buff_signature,
+    compute_gear_hash,
+    export_simc_ref_bundle,
     parse_saved_variables_talents,
     run_simc_build_reference,
     write_atomic_utf8,
@@ -386,12 +390,28 @@ def _resolve_simc_ref(
     scenario_hint = "st"
     build_hash = ""
     buff_sig = "nobuff"
+    desired_targets: int | None = None
+    duration_s: float | None = None
+    gear_hash = ""
     if isinstance(pull, dict):
-        scenario_hint = str(pull.get("scenario_hint") or infer_scenario_hint(str(pull.get("target", ""))))
+        t_breakdown = pull.get("target_breakdown") if isinstance(pull.get("target_breakdown"), list) else None
+        target_name = str(pull.get("target", ""))
+        scenario_hint = str(pull.get("scenario_hint") or infer_scenario_hint(target_name, t_breakdown))
+        desired_targets = infer_desired_targets(scenario_hint, target_name, t_breakdown)
+        dur_raw = pull.get("duration_s")
+        if isinstance(dur_raw, (int, float)) and float(dur_raw) > 0:
+            duration_s = float(dur_raw)
         build_hash = str(pull.get("build_hash", "") or "")
         buffs_det = pull.get("buffs_detected")
         if isinstance(buffs_det, dict):
             buff_sig = compute_buff_signature(buffs_det)
+    if isinstance(cfg, dict) and cfg.get("profile"):
+        prof_p = Path(str(cfg["profile"]))
+        if prof_p.exists():
+            try:
+                gear_hash = compute_gear_hash(prof_p.read_text(encoding="utf-8-sig", errors="ignore"))
+            except OSError:
+                pass
     ref_cache_path = Path(str(cfg.get("simc_ref_cache", DEFAULT_REF_CACHE_PATH))) if isinstance(cfg, dict) else DEFAULT_REF_CACHE_PATH
     simc_json_st = simc_json_path if simc_json_path else (
         Path(str(cfg["simc_json"])) if isinstance(cfg, dict) and cfg.get("simc_json") else DEFAULT_SIMC_JSON
@@ -406,6 +426,10 @@ def _resolve_simc_ref(
         simc_json_st=simc_json_st,
         simc_json_aoe=simc_json_aoe,
         buff_sig=buff_sig,
+        desired_targets=desired_targets,
+        duration_s=duration_s,
+        gear_hash=gear_hash,
+        buffs_mode="nobuff" if buff_sig in ("", "nobuff") else "raidbuff",
     )
 
 
@@ -416,16 +440,23 @@ def ensure_simc_build_reference(
     cfg: dict[str, object] | None = None,
     force_resim: bool = False,
 ) -> dict[str, object] | None:
-    """Auto-run SimC for the pull's exact build, scenario and detected buffs if not cached."""
+    """Auto-run SimC for the pull's exact build, gear, scenario, targets, duration and buffs if not cached."""
     if not simc_exe or not simc_exe.exists() or not profile_path or not profile_path.exists():
         return None
-    scenario_hint = str(pull.get("scenario_hint") or infer_scenario_hint(str(pull.get("target", ""))))
-    scen = "aoe" if scenario_hint == "aoe" else "st"
+    t_breakdown = pull.get("target_breakdown") if isinstance(pull.get("target_breakdown"), list) else None
+    target_name = str(pull.get("target", ""))
+    scenario_hint = str(pull.get("scenario_hint") or infer_scenario_hint(target_name, t_breakdown))
+    scen = "aoe" if scenario_hint == "aoe" else ("cleave" if scenario_hint == "cleave" else "st")
+    desired_targets = infer_desired_targets(scen, target_name, t_breakdown)
+    dur_raw = pull.get("duration_s")
+    duration_s = float(dur_raw) if isinstance(dur_raw, (int, float)) and float(dur_raw) > 0 else None
     talent_string = str(pull.get("talent_string", "") or "")
     build_hash = str(pull.get("build_hash", "") or "")
     spec_id_raw = pull.get("spec_id")
     spec_id = int(spec_id_raw) if isinstance(spec_id_raw, (int, float)) and not isinstance(spec_id_raw, bool) else None
     buffs_det = pull.get("buffs_detected") if isinstance(pull.get("buffs_detected"), dict) else None
+    buff_sig = compute_buff_signature(buffs_det)
+    buffs_mode = "nobuff" if buff_sig in ("", "nobuff") else "raidbuff"
     ref_cache_path = Path(str(cfg.get("simc_ref_cache", DEFAULT_REF_CACHE_PATH))) if isinstance(cfg, dict) else DEFAULT_REF_CACHE_PATH
     res = run_simc_build_reference(
         simc_exe=simc_exe,
@@ -437,13 +468,18 @@ def ensure_simc_build_reference(
         ref_cache_path=ref_cache_path,
         force_resim=force_resim,
         buffs_detected=buffs_det,
+        desired_targets=desired_targets,
+        duration_s=duration_s,
+        fight_style="Patchwerk",
+        buffs_mode=buffs_mode,
     )
     scen_res = (res.get("results") or {}).get(scen) if isinstance(res, dict) else None
     if isinstance(scen_res, dict) and scen_res.get("status") == "ok":
         cached_lbl = "cache" if scen_res.get("cached") else "calcule"
         print(
             f"[PilouCoach] SimC ref build ({cached_lbl}): build={res.get('build_hash')} "
-            f"scen={scen} buffs={scen_res.get('buff_sig')} dps={scen_res.get('dps')}"
+            f"scen={scen} targets={desired_targets} max_time={scen_res.get('max_time')}s "
+            f"buffs={buffs_mode} key={scen_res.get('build_ref_key')} dps={scen_res.get('dps')}"
         )
     elif isinstance(res, dict):
         print(
@@ -1223,6 +1259,13 @@ def main() -> None:
             ref_cache_path=ref_cache_path,
             force_resim=args.force_resim,
             buffs_detected=buffs_detected,
+        )
+        export_simc_ref_bundle(
+            ref_cache_path=ref_cache_path,
+            export_path=DEFAULT_REF_EXPORT_PATH,
+            preferred_build_hash=build_hash or None,
+            preferred_scenario=args.scenario,
+            profile_path=eff_profile or args.profile,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return

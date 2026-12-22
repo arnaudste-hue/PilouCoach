@@ -337,7 +337,9 @@ def save_external_ai_prompt(
     out_path = out_dir / f"{safe_type}_{safe_ts}.md"
 
     ref = compact_payload.get("reference") if isinstance(compact_payload.get("reference"), dict) else {}
-    ref_meta = compact_payload.get("simc_ref_meta") if isinstance(compact_payload.get("simc_ref_meta"), dict) else {}
+    ref_meta_raw = compact_payload.get("simc_ref_meta")
+    ref_details_raw = compact_payload.get("simc_ref_details")
+    ref_meta = ref_details_raw if isinstance(ref_details_raw, dict) else (ref_meta_raw if isinstance(ref_meta_raw, dict) else {})
     talent_info = compact_payload.get("talent_info") if isinstance(compact_payload.get("talent_info"), dict) else {}
     timeline = compact_payload.get("timeline_comparison") if isinstance(compact_payload.get("timeline_comparison"), dict) else {}
 

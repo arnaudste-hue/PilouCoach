@@ -16,6 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LAST_PULL = PROJECT_ROOT / "history" / "last_pull.json"
 DEFAULT_CACHE_PATH = Path(__file__).resolve().parent / "simc_cache.json"
 DEFAULT_REF_CACHE_PATH = Path(__file__).resolve().parent / "simc_ref_cache.json"
+DEFAULT_REF_EXPORT_PATH = PROJECT_ROOT / "history" / "simc_ref_export.json"
 DEFAULT_ST_JSON = PROJECT_ROOT / "_test_out.json"
 DEFAULT_AOE_JSON = PROJECT_ROOT / "_test_out_aoe.json"
 DEFAULT_MAX_PROFILESETS = 15
@@ -412,12 +413,28 @@ def compute_buff_signature(buffs_detected: dict[str, object] | None) -> str:
     return hashlib.sha256(payload).hexdigest()[:8]
 
 
-def build_simc_buff_options(buffs_detected: dict[str, object] | None) -> list[str]:
-    """Return SimC options that disable every buff/consumable unless detected in the pull."""
+def build_simc_buff_options(
+    buffs_detected: dict[str, object] | None,
+    buffs_mode: str | None = None,
+) -> list[str]:
+    """Return SimC options that disable every buff/consumable unless detected in the pull (or raidbuff mode)."""
+    mode_norm = (buffs_mode or "").strip().lower()
+    if mode_norm == "raidbuff" and not isinstance(buffs_detected, dict):
+        return [
+            "optimal_raid=1",
+            "override.bloodlust=1",
+        ]
     norm = normalize_buffs_detected(buffs_detected)
+    if mode_norm == "raidbuff":
+        opts_raid: list[str] = [
+            "optimal_raid=1",
+            f"override.bloodlust={1 if norm['bloodlust'] else 1}",
+        ]
+        return opts_raid
     opts: list[str] = [
         "optimal_raid=0",
         f"override.bloodlust={1 if norm['bloodlust'] else 0}",
+        "override.power_infusion=0",
     ]
     for buff_key in norm["raid_buffs"]:
         opts.append(f"override.{buff_key}=1")
@@ -434,13 +451,383 @@ def build_simc_buff_options(buffs_detected: dict[str, object] | None) -> list[st
     return opts
 
 
-def compute_build_ref_key(build_hash: str, scenario: str, buff_sig: str = "nobuff") -> str:
+def _normalize_scenario(scenario: str) -> str:
+    low = (scenario or "").strip().lower()
+    if low == "aoe":
+        return "aoe"
+    if low == "cleave":
+        return "cleave"
+    return "st"
+
+
+def infer_desired_targets(
+    scenario: str = "st",
+    target: str = "",
+    target_breakdown: list[dict[str, object]] | None = None,
+) -> int:
+    """Detect real target count from target_breakdown or target name/scenario."""
+    if isinstance(target_breakdown, list) and target_breakdown:
+        meaningful = [
+            t
+            for t in target_breakdown
+            if isinstance(t, dict)
+            and float(t.get("damage", 0) or 0) > 0
+            and (t.get("pct") is None or float(t.get("pct", 0) or 0) >= 2.0)
+        ]
+        if len(meaningful) >= 2:
+            return min(len(meaningful), 20)
+        if len(meaningful) == 1:
+            # Single entry in breakdown: trust name/scenario if it explicitly indicates an AoE dummy
+            low_t = (target or "").strip().lower()
+            if any(kw in low_t for kw in ("zone", "aoe", "multi", "pack", "group")):
+                return 5
+            if "cleave" in low_t:
+                return 2
+            return 1
+    scen = _normalize_scenario(scenario)
+    low_t = (target or "").strip().lower()
+    if scen == "aoe" or any(kw in low_t for kw in ("zone", "aoe", "multi", "pack", "group")):
+        return 5
+    if scen == "cleave" or "cleave" in low_t:
+        return 2
+    return 1
+
+
+def compute_build_ref_key(
+    build_hash: str,
+    scenario: str,
+    buff_sig: str = "nobuff",
+    *,
+    gear_hash: str = "",
+    desired_targets: int | None = None,
+    duration_bucket: str = "",
+    buffs_mode: str = "",
+) -> str:
+    """Build cache key.
+
+    When extended pull parameters (gear_hash, desired_targets, duration_bucket, buffs_mode)
+    are supplied, emits the composite key:
+        {build_hash}:{gear_hash}:{scenario}:t{targets}:{buffs_mode}:{duration_bucket}
+    Otherwise returns the legacy {build_hash}:{scenario}[:{buff_sig}] format for backward compatibility.
+    """
     clean_hash = (build_hash or "generic").strip().lower()
-    clean_scen = "aoe" if (scenario or "").strip().lower() == "aoe" else "st"
+    clean_scen = _normalize_scenario(scenario)
     clean_buff = (buff_sig or "nobuff").strip().lower()
+
+    if gear_hash or desired_targets is not None or duration_bucket or buffs_mode:
+        g_part = (gear_hash or "nogear").strip().lower()
+        default_t = 5 if clean_scen == "aoe" else (2 if clean_scen == "cleave" else 1)
+        t_val = max(1, int(desired_targets)) if desired_targets is not None else default_t
+        b_mode = (buffs_mode or ("nobuff" if clean_buff in ("", "nobuff") else "raidbuff")).strip().lower()
+        if b_mode == "buffed":
+            b_mode = "raidbuff"
+        if b_mode == "nobuff" and clean_buff in ("", "nobuff"):
+            b_part = "nobuff"
+        elif clean_buff in ("", "nobuff", "raidbuff"):
+            b_part = b_mode
+        else:
+            b_part = f"{b_mode}-{clean_buff}"
+        d_part = (duration_bucket or "180-360s").strip().lower()
+        return f"{clean_hash}:{g_part}:{clean_scen}:t{t_val}:{b_part}:{d_part}"
+
     if clean_buff in ("", "nobuff"):
         return f"{clean_hash}:{clean_scen}"
     return f"{clean_hash}:{clean_scen}:{clean_buff}"
+
+
+_GEAR_LINE_RE = re.compile(
+    r"^\s*(?:head|neck|shoulder|shoulders|back|chest|wrist|wrists|hands|waist|legs|feet|finger1|finger2|trinket1|trinket2|main_hand|off_hand)\s*=",
+    re.I,
+)
+
+
+def compute_gear_hash(profile_text: str) -> str:
+    """Compute a stable 8-char SHA-256 hash over equipped gear lines in a .simc profile."""
+    gear_lines = sorted(
+        line.strip()
+        for line in (profile_text or "").splitlines()
+        if _GEAR_LINE_RE.match(line)
+    )
+    if not gear_lines:
+        return ""
+    payload = "\n".join(gear_lines).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:8]
+
+
+def compute_duration_bucket(duration_s: float) -> str:
+    """Classify pull/sim duration into a canonical bucket (avoid comparing 108s pull vs 300s sim)."""
+    dur = max(0.0, float(duration_s or 0.0))
+    if dur < 60.0:
+        return "0-60s"
+    if dur < 90.0:
+        return "60-90s"
+    if dur < 120.0:
+        return "90-120s"
+    if dur < 180.0:
+        return "120-180s"
+    if dur < 360.0:
+        return "180-360s"
+    return "360s+"
+
+
+KNOWN_PET_SUMMON_IDS: frozenset[int] = frozenset({
+    688,      # Summon Imp (precombat)
+    104317,   # Wild Imp
+    279910,   # Wild Imp (alternate)
+    193331,   # Call Dreadstalkers summon 1
+    193332,   # Call Dreadstalkers summon 2
+    455465,   # Summon Gloomhound
+    428565,   # Summon Mother of Chaos
+    428571,   # Summon Overlord
+    434400,   # Summon Pit Lord
+    1276283,  # Dominion of Argus: Antoran Inquisitor
+    1276182,  # Dominion of Argus: Antoran Jailer
+    1282502,  # Dominion of Argus: Grand Warlock Alythess
+    1282501,  # Dominion of Argus: Lady Sacrolash
+})
+
+KNOWN_PASSIVE_PROC_IDS: frozenset[int] = frozenset({
+    1309535,  # Isolated Implosion
+    1310209,  # Void Eruption (Diabolist/passive proc)
+})
+
+_PET_ACTION_NAME_TOKENS = (
+    "wild_imp",
+    "wild imp",
+    "_summon",
+    "summon_gloomhound",
+    "summon_mother_of_chaos",
+    "summon_overlord",
+    "summon_pit_lord",
+    "dominion_of_argus_",
+    "dominion of argus:",
+    "felguard:",
+    "wrathguard:",
+)
+
+_PASSIVE_PROC_NAME_TOKENS = (
+    "isolated_implosion",
+    "isolated implosion",
+    "void_eruption",
+    "void eruption",
+    "auto_attack",
+    "melee",
+    "legion_strike",
+    "felstorm",
+)
+
+
+def classify_simc_action_kind(
+    internal_name: str,
+    spell_name: str,
+    spell_id: int | None,
+    total_execute_time: float | None = None,
+) -> str:
+    """Classify a SimC action as cast_actif, pet_action, or proc_passif."""
+    if total_execute_time is not None and total_execute_time > 0.0:
+        return "cast_actif"
+    low_int = (internal_name or "").strip().lower()
+    low_sp = (spell_name or "").strip().lower()
+    if spell_id in KNOWN_PET_SUMMON_IDS:
+        return "pet_action"
+    if spell_id in KNOWN_PASSIVE_PROC_IDS:
+        return "proc_passif"
+    if any(tok in low_int or tok in low_sp for tok in _PET_ACTION_NAME_TOKENS):
+        return "pet_action"
+    if low_int in ("imp", "felguard", "voidwalker", "felhunter", "succubus"):
+        return "pet_action"
+    if any(tok in low_int or tok in low_sp for tok in _PASSIVE_PROC_NAME_TOKENS):
+        return "proc_passif"
+    if total_execute_time is not None and total_execute_time <= 0.0:
+        return "proc_passif"
+    return "cast_actif"
+
+
+def is_sample_identifier(value: str) -> bool:
+    low = (value or "").strip().lower()
+    return low.startswith("demo-") or "sample" in low
+
+
+def _extract_simc_summary_from_json(json_path: Path) -> dict[str, object] | None:
+    if not json_path.exists():
+        return None
+    try:
+        raw = json.loads(json_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    players = raw.get("sim", {}).get("players", []) if isinstance(raw, dict) else []
+    if not players or not isinstance(players, list) or not isinstance(players[0], dict):
+        return None
+    player = players[0]
+    cd = player.get("collected_data", {})
+    if not isinstance(cd, dict):
+        return None
+    dps = float(cd.get("dps", {}).get("mean", 0.0) or 0.0)
+    fight_length = float(cd.get("fight_length", {}).get("mean", 0.0) or 0.0)
+    exec_actions = float(cd.get("executed_foreground_actions", {}).get("mean", 0.0) or 0.0)
+    minutes = fight_length / 60.0 if fight_length > 0.0 else 0.0
+    total_cpm = round(exec_actions / minutes, 2) if minutes > 0.0 else 0.0
+
+    best_by_name: dict[str, dict[str, object]] = {}
+    stats = player.get("stats", [])
+    if isinstance(stats, list) and minutes > 0.0:
+        for entry in stats:
+            if not isinstance(entry, dict):
+                continue
+            exec_mean = float((entry.get("num_executes") or {}).get("mean", 0.0) or 0.0)
+            if exec_mean <= 0.0:
+                continue
+            internal_name = str(entry.get("name", "") or "")
+            if internal_name == "augmentation":
+                continue
+            spell_name = str(entry.get("spell_name") or internal_name or "Unknown")
+            spell_id = entry.get("id")
+            spell_id_int = int(spell_id) if isinstance(spell_id, (int, float)) else None
+            exec_time_mean = float((entry.get("total_execute_time") or {}).get("mean", 0.0) or 0.0)
+            action_kind = classify_simc_action_kind(internal_name, spell_name, spell_id_int, exec_time_mean)
+            prev = best_by_name.get(spell_name)
+            # Prefer cast_actif over passive/pet duplicates sharing the same spell_name (e.g. Call Dreadstalkers)
+            should_replace = False
+            if prev is None:
+                should_replace = True
+            elif prev.get("action_kind") != "cast_actif" and action_kind == "cast_actif":
+                should_replace = True
+            elif prev.get("action_kind") == action_kind and exec_mean > float(prev["casts"]):
+                should_replace = True
+            if should_replace:
+                best_by_name[spell_name] = {
+                    "id": spell_id_int,
+                    "name": spell_name,
+                    "casts": round(exec_mean, 2),
+                    "casts_per_min": round(exec_mean / minutes, 2),
+                    "action_kind": action_kind,
+                }
+    top_actions = sorted(
+        best_by_name.values(),
+        key=lambda row: (
+            0 if row.get("action_kind") == "cast_actif" else 1,
+            -float(row["casts_per_min"]),
+            str(row["name"]),
+        ),
+    )[:16]
+    opts = raw.get("sim", {}).get("options", {}) if isinstance(raw.get("sim"), dict) else {}
+    return {
+        "dps": round(dps, 1),
+        "fight_length_s": round(fight_length, 2),
+        "casts_per_min": total_cpm,
+        "fight_style": str(opts.get("fight_style", "") or ""),
+        "desired_targets": opts.get("desired_targets", None),
+        "simc_version": str(raw.get("version", "") or ""),
+        "profile_source": str(player.get("profile_source", "") or ""),
+        "top_actions": top_actions,
+    }
+
+
+def export_simc_ref_bundle(
+    ref_cache_path: Path | None = DEFAULT_REF_CACHE_PATH,
+    export_path: Path | None = DEFAULT_REF_EXPORT_PATH,
+    preferred_build_hash: str | None = None,
+    preferred_scenario: str = "st",
+    profile_path: Path | None = None,
+) -> dict[str, object] | None:
+    """Export daemon SimC build references into a strict JSON bundle consumed by PilouCoachWeb."""
+    if not export_path:
+        return None
+    entries = load_simc_ref_cache(ref_cache_path)
+    gear_hash_from_profile = ""
+    if profile_path and profile_path.exists():
+        try:
+            gear_hash_from_profile = compute_gear_hash(profile_path.read_text(encoding="utf-8-sig", errors="ignore"))
+        except OSError:
+            pass
+
+    exported_refs: dict[str, dict[str, object]] = {}
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        json_path_raw = entry.get("json_path")
+        if not isinstance(json_path_raw, str) or not json_path_raw:
+            continue
+        json_path = Path(json_path_raw)
+        summary = _extract_simc_summary_from_json(json_path)
+        if summary is None:
+            continue
+        b_hash = str(entry.get("build_hash", "generic") or "generic").strip()
+        is_generic = b_hash.lower() == "generic"
+        is_sample = is_sample_identifier(b_hash) or is_sample_identifier(str(summary.get("profile_source", "")))
+        scen = _normalize_scenario(str(entry.get("scenario", "st")))
+        buff_sig = str(entry.get("buff_sig", "nobuff") or "nobuff").strip().lower()
+        raw_bmode = str(entry.get("buffs_mode") or ("nobuff" if buff_sig in ("", "nobuff") else "raidbuff")).strip().lower()
+        buffs_mode = "raidbuff" if raw_bmode in ("buffed", "raidbuff") else "nobuff"
+        fight_len = float(summary.get("fight_length_s", 0.0) or 0.0)
+        duration_bucket = str(entry.get("duration_bucket") or compute_duration_bucket(fight_len))
+        build_ref_key = str(entry.get("build_ref_key") or key or compute_build_ref_key(b_hash, scen, buff_sig))
+        simc_ref_meta = "generic_simc" if (is_generic or is_sample) else "build_simc"
+        gear_hash = str(entry.get("gear_hash") or gear_hash_from_profile or "")
+
+        exported_refs[build_ref_key] = {
+            "source": "simc",
+            "build_ref_key": build_ref_key,
+            "scenario": scen,
+            "spec_id": entry.get("spec_id"),
+            "build_hash": b_hash,
+            "gear_hash": gear_hash,
+            "talent_string": str(entry.get("talent_string", "") or ""),
+            "fight_style": str(summary.get("fight_style") or entry.get("fight_style") or "Patchwerk"),
+            "desired_targets": summary.get("desired_targets", entry.get("desired_targets")),
+            "buff_sig": buff_sig,
+            "buffs_mode": buffs_mode,
+            "duration_bucket": duration_bucket,
+            "max_time": entry.get("max_time"),
+            "simc_ref_meta": simc_ref_meta,
+            "ref_matched": str(entry.get("ref_matched") or ("exact" if simc_ref_meta == "build_simc" else "fallback")),
+            "is_build_matched": simc_ref_meta == "build_simc",
+            "is_fallback_sample": is_sample,
+            "dps": summary["dps"],
+            "fight_length_s": summary["fight_length_s"],
+            "casts_per_min": summary["casts_per_min"],
+            "simc_version": summary["simc_version"],
+            "profile_source": summary["profile_source"],
+            "json_path": str(json_path),
+            "top_actions": summary["top_actions"],
+            "updated_at": str(entry.get("updated_at", "") or ""),
+        }
+
+    # Select active reference: prefer real build matching preferred_build_hash/scenario, never sample over real.
+    active: dict[str, object] | None = None
+    pref_hash = (preferred_build_hash or "").strip().lower()
+    pref_scen = "aoe" if (preferred_scenario or "").strip().lower() == "aoe" else "st"
+    if pref_hash and pref_hash != "generic":
+        for candidate_key in (f"{pref_hash}:{pref_scen}", f"{pref_hash}:st", f"{pref_hash}:aoe"):
+            cand = exported_refs.get(candidate_key)
+            if cand and not cand.get("is_fallback_sample"):
+                active = cand
+                break
+    if active is None:
+        real_candidates = [
+            v for v in exported_refs.values()
+            if v.get("simc_ref_meta") == "build_simc" and not v.get("is_fallback_sample")
+        ]
+        real_candidates.sort(key=lambda r: (0 if r.get("scenario") == pref_scen else 1, str(r.get("updated_at", ""))), reverse=False)
+        if real_candidates:
+            # Prefer matching scenario, then newest updated_at
+            same_scen = [c for c in real_candidates if c.get("scenario") == pref_scen]
+            pool = same_scen if same_scen else real_candidates
+            active = max(pool, key=lambda r: str(r.get("updated_at", "")))
+    if active is None and exported_refs:
+        gen_candidates = [v for v in exported_refs.values() if not v.get("is_fallback_sample")]
+        if gen_candidates:
+            active = max(gen_candidates, key=lambda r: str(r.get("updated_at", "")))
+
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+        "source_cache": str(ref_cache_path) if ref_cache_path else "",
+        "active": active,
+        "entries": exported_refs,
+    }
+    write_atomic_utf8(export_path, json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    return payload
 
 
 def load_simc_ref_cache(cache_path: Path | None = DEFAULT_REF_CACHE_PATH) -> dict[str, dict[str, object]]:
@@ -498,15 +885,50 @@ def _compute_ref_sha256(
     fight_style: str,
     desired_targets: int,
     buff_options: list[str] | None = None,
+    max_time: int | None = None,
+    vary_combat_length: float = 0.05,
 ) -> str:
     norm = profile_text.replace("\r\n", "\n").replace("\r", "\n").strip()
     buffs_str = "\n".join(buff_options or [])
+    time_str = f"{max_time if max_time is not None else 300}|{vary_combat_length:.2f}"
     raw = (
         f"{norm}\n---TALENTS---\n{talent_string.strip()}"
-        f"\n---SCEN---\n{scenario}|{fight_style}|{desired_targets}"
+        f"\n---SCEN---\n{scenario}|{fight_style}|{desired_targets}|{time_str}"
         f"\n---BUFFS---\n{buffs_str}"
     ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def build_simc_profile_for_pull(
+    base_profile: str,
+    *,
+    talent_string: str = "",
+    fight_style: str = "Patchwerk",
+    desired_targets: int = 1,
+    duration_s: float | None = None,
+    vary_combat_length: float = 0.05,
+    buffs_detected: dict[str, object] | None = None,
+    buffs_mode: str | None = None,
+) -> tuple[str, int, list[str]]:
+    """Generate a .simc profile aligned with a real pull's talents, targets, duration and buffs."""
+    profile_with_talents = _replace_talents_in_profile(base_profile, talent_string)
+    max_time = max(30, int(round(duration_s))) if (duration_s is not None and duration_s > 0) else 300
+    buff_options = build_simc_buff_options(buffs_detected, buffs_mode=buffs_mode)
+    sim_lines = [
+        profile_with_talents.rstrip(),
+        "",
+        f"fight_style={fight_style}",
+        f"desired_targets={max(1, int(desired_targets))}",
+        f"max_time={max_time}",
+        f"vary_combat_length={vary_combat_length:.2f}",
+        *buff_options,
+        "",
+    ]
+    return "\n".join(sim_lines), max_time, buff_options
+
+
+def _safe_filename_part(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "_", (value or "").replace("+", "plus")).strip("_") or "x"
 
 
 def run_simc_build_reference(
@@ -522,12 +944,17 @@ def run_simc_build_reference(
     force_resim: bool = False,
     timeout_s: int = DEFAULT_TIMEOUT_S,
     buffs_detected: dict[str, object] | None = None,
+    desired_targets: int | None = None,
+    duration_s: float | None = None,
+    fight_style: str | None = None,
+    buffs_mode: str | None = None,
+    vary_combat_length: float = 0.05,
 ) -> dict[str, object]:
-    """Run SimC for ST and/or AoE using the active build's talent string and detected buffs only."""
+    """Run SimC aligned with the pull's exact build, gear, scenario, targets, duration, and buffs."""
     scen_norm = (scenario or "both").strip().lower()
     if scen_norm == "both":
         scenarios = ["st", "aoe"]
-    elif scen_norm in {"st", "aoe"}:
+    elif scen_norm in {"st", "cleave", "aoe"}:
         scenarios = [scen_norm]
     else:
         scenarios = ["st", "aoe"]
@@ -540,7 +967,11 @@ def run_simc_build_reference(
 
     norm_buffs = normalize_buffs_detected(buffs_detected)
     buff_sig = compute_buff_signature(norm_buffs)
-    buff_options = build_simc_buff_options(norm_buffs)
+    resolved_buffs_mode = (buffs_mode or ("nobuff" if buff_sig in ("", "nobuff") else "raidbuff")).strip().lower()
+    if resolved_buffs_mode == "buffed":
+        resolved_buffs_mode = "raidbuff"
+    if resolved_buffs_mode not in ("nobuff", "raidbuff"):
+        resolved_buffs_mode = "nobuff"
 
     if not simc_exe or not simc_exe.exists():
         return {"status": "error", "error": f"simc.exe introuvable ({simc_exe})", "build_hash": resolved_hash, "results": {}}
@@ -548,17 +979,48 @@ def run_simc_build_reference(
         return {"status": "error", "error": f"profil .simc introuvable ({profile_path})", "build_hash": resolved_hash, "results": {}}
 
     base_profile = profile_path.read_text(encoding="utf-8-sig", errors="ignore")
-    profile_with_talents = _replace_talents_in_profile(base_profile, talent_string)
+    gear_hash = compute_gear_hash(base_profile)
     cache_entries = load_simc_ref_cache(ref_cache_path)
     results: dict[str, dict[str, object]] = {}
     cache_dirty = False
 
     for scen in scenarios:
-        fight_style = "Patchwerk"
-        desired_targets = 5 if scen == "aoe" else 1
-        target_json = out_aoe_json if scen == "aoe" else out_st_json
-        cache_key = compute_build_ref_key(resolved_hash, scen, buff_sig)
-        sha = _compute_ref_sha256(profile_with_talents, talent_string, scen, fight_style, desired_targets, buff_options)
+        eff_fight_style = (fight_style or "Patchwerk").strip() or "Patchwerk"
+        if desired_targets is not None and int(desired_targets) >= 1 and len(scenarios) == 1:
+            eff_targets = int(desired_targets)
+        else:
+            eff_targets = 5 if scen == "aoe" else (2 if scen == "cleave" else 1)
+
+        sim_text, max_time, buff_options = build_simc_profile_for_pull(
+            base_profile,
+            talent_string=talent_string,
+            fight_style=eff_fight_style,
+            desired_targets=eff_targets,
+            duration_s=duration_s,
+            vary_combat_length=vary_combat_length,
+            buffs_detected=buffs_detected,
+            buffs_mode=resolved_buffs_mode,
+        )
+        req_duration_bucket = compute_duration_bucket(float(max_time))
+        cache_key = compute_build_ref_key(
+            resolved_hash,
+            scen,
+            buff_sig,
+            gear_hash=gear_hash,
+            desired_targets=eff_targets,
+            duration_bucket=req_duration_bucket,
+            buffs_mode=resolved_buffs_mode,
+        )
+        sha = _compute_ref_sha256(
+            _replace_talents_in_profile(base_profile, talent_string),
+            talent_string,
+            scen,
+            eff_fight_style,
+            eff_targets,
+            buff_options,
+            max_time=max_time,
+            vary_combat_length=vary_combat_length,
+        )
 
         cached = cache_entries.get(cache_key)
         if (
@@ -572,36 +1034,38 @@ def run_simc_build_reference(
                 "status": "ok",
                 "cached": True,
                 "key": cache_key,
+                "build_ref_key": cache_key,
                 "json_path": cached["json_path"],
                 "sha256": sha,
-                "fight_style": fight_style,
-                "desired_targets": desired_targets,
+                "fight_style": eff_fight_style,
+                "desired_targets": eff_targets,
+                "max_time": max_time,
+                "duration_bucket": req_duration_bucket,
+                "gear_hash": gear_hash,
                 "buff_sig": buff_sig,
+                "buffs_mode": resolved_buffs_mode,
                 "buffs_options": buff_options,
+                "ref_matched": "exact",
                 "dps": cached.get("dps"),
             }
             continue
 
         builds_dir = PROJECT_ROOT / "history" / "simc_builds"
         builds_dir.mkdir(parents=True, exist_ok=True)
-        file_suffix = f"{scen}" if buff_sig == "nobuff" else f"{scen}_{buff_sig}"
+        fname = (
+            f"{_safe_filename_part(resolved_hash)}_{_safe_filename_part(gear_hash or 'nogear')}_"
+            f"{scen}_t{eff_targets}_{_safe_filename_part(resolved_buffs_mode)}_{_safe_filename_part(req_duration_bucket)}.json"
+        )
+        target_json = out_aoe_json if scen == "aoe" else out_st_json
         out_json_path = (
-            builds_dir / f"{resolved_hash}_{file_suffix}.json"
+            builds_dir / fname
             if resolved_hash != "generic"
-            else (target_json if buff_sig == "nobuff" and target_json else (builds_dir / f"generic_{file_suffix}.json"))
+            else (target_json if resolved_buffs_mode == "nobuff" and max_time == 300 and target_json else (builds_dir / fname))
         )
 
         with tempfile.TemporaryDirectory(prefix="piloucoach_build_") as tmp_dir:
             tmp_profile = Path(tmp_dir) / f"build_{scen}.simc"
-            sim_lines = [
-                profile_with_talents.rstrip(),
-                "",
-                f"fight_style={fight_style}",
-                f"desired_targets={desired_targets}",
-                *buff_options,
-                "",
-            ]
-            tmp_profile.write_text("\n".join(sim_lines), encoding="utf-8", newline="\n")
+            tmp_profile.write_text(sim_text, encoding="utf-8", newline="\n")
             cmd = [
                 str(simc_exe),
                 str(tmp_profile),
@@ -616,7 +1080,7 @@ def run_simc_build_reference(
                     check=False,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
-                results[scen] = {"status": "error", "cached": False, "error": str(exc), "key": cache_key}
+                results[scen] = {"status": "error", "cached": False, "error": str(exc), "key": cache_key, "command": cmd}
                 continue
 
             if proc.returncode != 0 or not out_json_path.exists():
@@ -625,27 +1089,51 @@ def run_simc_build_reference(
                     "status": "error",
                     "cached": False,
                     "key": cache_key,
+                    "command": cmd,
                     "error": err_tail[-1] if err_tail else f"code {proc.returncode}",
                 }
                 continue
 
         dps_val = 0.0
+        fight_len_val = float(max_time)
         try:
             data = json.loads(out_json_path.read_text(encoding="utf-8-sig"))
             players = data.get("sim", {}).get("players", [])
             if players and isinstance(players, list):
-                dps_val = float(players[0].get("collected_data", {}).get("dps", {}).get("mean", 0.0) or 0.0)
+                cd = players[0].get("collected_data", {})
+                dps_val = float(cd.get("dps", {}).get("mean", 0.0) or 0.0)
+                fl = float(cd.get("fight_length", {}).get("mean", 0.0) or 0.0)
+                if fl > 0.0:
+                    fight_len_val = fl
         except (OSError, json.JSONDecodeError):
             pass
 
+        duration_bucket = req_duration_bucket
+        existing_entry = cache_entries.get(cache_key)
+        existing_is_real = (
+            isinstance(existing_entry, dict)
+            and str(existing_entry.get("build_hash", "generic")).lower() != "generic"
+            and not is_sample_identifier(str(existing_entry.get("build_hash", "")))
+            and not bool(existing_entry.get("is_fallback_sample", False))
+        )
+        new_is_sample_or_generic = resolved_hash.lower() == "generic" or is_sample_identifier(resolved_hash)
+
         entry: dict[str, object] = {
+            "build_ref_key": cache_key,
             "build_hash": resolved_hash,
+            "gear_hash": gear_hash,
             "scenario": scen,
             "spec_id": spec_id,
             "talent_string": talent_string,
-            "fight_style": fight_style,
-            "desired_targets": desired_targets,
+            "fight_style": eff_fight_style,
+            "desired_targets": eff_targets,
+            "max_time": max_time,
+            "fight_length_s": round(fight_len_val, 2),
             "buff_sig": buff_sig,
+            "buffs_mode": resolved_buffs_mode,
+            "duration_bucket": duration_bucket,
+            "ref_matched": "exact",
+            "is_fallback_sample": new_is_sample_or_generic and is_sample_identifier(resolved_hash),
             "buffs_detected": norm_buffs,
             "buffs_options": buff_options,
             "sha256": sha,
@@ -653,17 +1141,25 @@ def run_simc_build_reference(
             "dps": round(dps_val, 1),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         }
-        cache_entries[cache_key] = entry
-        cache_dirty = True
+        if not (existing_is_real and new_is_sample_or_generic):
+            cache_entries[cache_key] = entry
+            cache_dirty = True
 
         results[scen] = {
             "status": "ok",
             "cached": False,
             "key": cache_key,
+            "build_ref_key": cache_key,
+            "gear_hash": gear_hash,
+            "buffs_mode": resolved_buffs_mode,
+            "duration_bucket": duration_bucket,
+            "max_time": max_time,
+            "fight_length_s": round(fight_len_val, 2),
+            "ref_matched": "exact",
             "json_path": str(out_json_path),
             "sha256": sha,
-            "fight_style": fight_style,
-            "desired_targets": desired_targets,
+            "fight_style": eff_fight_style,
+            "desired_targets": eff_targets,
             "buff_sig": buff_sig,
             "buffs_options": buff_options,
             "dps": round(dps_val, 1),
@@ -671,6 +1167,15 @@ def run_simc_build_reference(
 
     if cache_dirty:
         save_simc_ref_cache(ref_cache_path, cache_entries)
+
+    if cache_dirty or not DEFAULT_REF_EXPORT_PATH.exists():
+        export_simc_ref_bundle(
+            ref_cache_path=ref_cache_path,
+            export_path=DEFAULT_REF_EXPORT_PATH,
+            preferred_build_hash=resolved_hash if resolved_hash != "generic" else None,
+            preferred_scenario=scenarios[0],
+            profile_path=profile_path,
+        )
 
     overall_ok = all(r.get("status") == "ok" for r in results.values()) and bool(results)
     return {
@@ -985,7 +1490,7 @@ def run_simc_batch(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Genere Data.lua pour PilouCoach (ecriture atomique, 0 token).")
-    parser.add_argument("--out", type=Path, required=True, help="Chemin vers addon/PilouCoach/Data.lua")
+    parser.add_argument("--out", type=Path, required=False, help="Chemin vers addon/PilouCoach/Data.lua")
     parser.add_argument("--saved-vars", type=Path, help="Chemin vers SavedVariables/PilouCoach.lua")
     parser.add_argument("--simc-exe", type=Path, help="Chemin optionnel vers simc.exe")
     parser.add_argument("--profile", type=Path, help="Chemin optionnel vers le profil .simc de Pilou")
@@ -1027,7 +1532,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--scenario",
-        choices=["st", "aoe", "both"],
+        choices=["st", "cleave", "aoe", "both"],
         default="both",
         help="Scenario cible pour --simc-build (defaut: both).",
     )
@@ -1039,13 +1544,23 @@ def main() -> None:
     )
     parser.add_argument("--talent-string", type=str, default="", help="Override talent_string pour --simc-build.")
     parser.add_argument("--build-hash", type=str, default="", help="Override build_hash pour --simc-build.")
+    parser.add_argument("--spec-id", type=int, default=None, help="Override spec_id pour --simc-build.")
+    parser.add_argument("--desired-targets", type=int, default=None, help="Nombre de cibles reel pour --simc-build.")
+    parser.add_argument("--duration-s", type=float, default=None, help="Duree du pull en secondes pour --simc-build.")
+    parser.add_argument("--fight-style", type=str, default="Patchwerk", help="fight_style SimC (defaut: Patchwerk).")
+    parser.add_argument(
+        "--buffs-mode",
+        choices=["nobuff", "raidbuff"],
+        default="nobuff",
+        help="Mode de buffs SimC (nobuff ou raidbuff).",
+    )
     args = parser.parse_args()
 
     if args.simc_build:
         talents = parse_saved_variables_talents(args.saved_vars) if args.saved_vars else {}
         t_str = args.talent_string or str(talents.get("talent_string", "") or "")
         b_hash = args.build_hash or str(talents.get("build_hash", "") or "")
-        s_id = talents.get("spec_id")
+        s_id = args.spec_id if args.spec_id is not None else talents.get("spec_id")
         res = run_simc_build_reference(
             simc_exe=args.simc_exe,
             profile_path=args.profile,
@@ -1056,9 +1571,16 @@ def main() -> None:
             ref_cache_path=args.ref_cache_path,
             force_resim=args.force_resim,
             timeout_s=args.timeout_s,
+            desired_targets=args.desired_targets,
+            duration_s=args.duration_s,
+            fight_style=args.fight_style,
+            buffs_mode=args.buffs_mode,
         )
         print(json.dumps(res, ensure_ascii=False))
         return
+
+    if not args.out:
+        parser.error("--out est requis hors mode --simc-build.")
 
     last_pull = load_last_pull(args.last_pull)
 
