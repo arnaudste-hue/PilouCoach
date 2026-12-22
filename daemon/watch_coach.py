@@ -1189,8 +1189,27 @@ def main() -> None:
             if args.spec is not None
             else (int(req_spec) if isinstance(req_spec, (int, float)) and not isinstance(req_spec, bool) else talents.get("spec_id"))
         )
-        talent_string = str(req_data.get("talent_string") or talents.get("talent_string", "") or "")
-        build_hash = str(args.build_hash or req_data.get("build_hash") or talents.get("build_hash", "") or "")
+        req_talent = str(req_data.get("talent_string") or "").strip()
+        sv_talent = str(talents.get("talent_string", "") or "").strip()
+        is_sample_talent = (
+            not req_talent
+            or req_talent.endswith("==")
+            or req_talent.startswith("CoQA/8d0zP3x")
+            or req_talent.startswith("CoQA/genericSimcRef")
+        )
+        if is_sample_talent and sv_talent:
+            if req_talent:
+                print("[PilouCoach] Info: talent_string de démo ignoré dans --request, utilisation des SavedVariables.")
+            talent_string = sv_talent
+        else:
+            talent_string = req_talent or sv_talent
+
+        req_hash = str(args.build_hash or req_data.get("build_hash") or "").strip()
+        sv_hash = str(talents.get("build_hash", "") or "").strip()
+        if (not req_hash or req_hash.lower().startswith("demo-")) and sv_hash:
+            build_hash = sv_hash
+        else:
+            build_hash = req_hash or sv_hash
         buffs_detected = req_data.get("buffs_detected") if isinstance(req_data.get("buffs_detected"), dict) else None
         eff_profile, _ = resolve_simc_for_pull(cfg, args.profile, spec_id)
         ref_cache_path = Path(str(cfg.get("simc_ref_cache", DEFAULT_REF_CACHE_PATH))) if isinstance(cfg, dict) else DEFAULT_REF_CACHE_PATH
