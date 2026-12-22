@@ -1,0 +1,10 @@
+## Interface: 120000
+## Title: PilouCoach
+## Notes: Pont local SimC / Coach pour Pilou (zero automatisation)
+## Author: Pilou
+## SavedVariables: PilouCoachDB
+## SavedVariablesPerCharacter: PilouCoachCharDB
+
+Data.lua
+Core.lua
+BagOverlay.lua

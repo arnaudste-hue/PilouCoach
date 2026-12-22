@@ -1,0 +1,18 @@
+{
+  "combat_log": "C:\\Apps\\World of Warcraft\\_retail_\\Logs\\WoWCombatLog.txt",
+  "gemini_file": "history\\gemini_analysis.json",
+  "idle_timeout_s": 6.0,
+  "last_pull": "history\\last_pull.json",
+  "llm_model": "",
+  "out_data": "addon\\PilouCoach\\Data.lua",
+  "player": "Pilou",
+  "poll_interval_s": 0.5,
+  "profile": "pilou.simc",
+  "pulls_history": "history\\pulls.jsonl",
+  "saved_vars": "C:\\Apps\\World of Warcraft\\_retail_\\WTF\\Account\\<ACCOUNT>\\<REALM>\\<CHARACTER>\\SavedVariables\\PilouCoach.lua",
+  "simc_cache": "daemon\\simc_cache.json",
+  "simc_exe": "C:\\Apps\\SimC\\simc.exe",
+  "simc_json": "_test_out.json",
+  "ui_lang": "fr",
+  "wow_dir": "C:\\Apps\\World of Warcraft\\_retail_"
+}

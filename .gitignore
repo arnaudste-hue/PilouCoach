@@ -1,0 +1,38 @@
+# Secrets & environment
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*credentials*
+
+# Local config & runtime data (may contain personal WoW paths/account names)
+daemon/config.json
+daemon/simc_cache.json
+daemon/llm_coach_cache.json
+history/
+addon/PilouCoach/Data.lua
+
+# Personal SimC profiles & generated outputs
+*.simc
+_test_out.json
+_test_*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Rust build artifacts
+ui-rust/target/
+*.exe
+*.pdb
+
+# OS & editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
