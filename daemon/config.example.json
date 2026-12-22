@@ -5,14 +5,20 @@
   "last_pull": "history\\last_pull.json",
   "llm_model": "",
   "out_data": "addon\\PilouCoach\\Data.lua",
-  "player": "Pilou",
+  "player": "",
   "poll_interval_s": 0.5,
-  "profile": "pilou.simc",
+  "profile": "",
   "pulls_history": "history\\pulls.jsonl",
   "saved_vars": "C:\\Apps\\World of Warcraft\\_retail_\\WTF\\Account\\<ACCOUNT>\\<REALM>\\<CHARACTER>\\SavedVariables\\PilouCoach.lua",
   "simc_cache": "daemon\\simc_cache.json",
   "simc_exe": "C:\\Apps\\SimC\\simc.exe",
   "simc_json": "_test_out.json",
+  "simc_json_aoe": "_test_out_aoe.json",
+  "simc_ref_cache": "daemon\\simc_ref_cache.json",
+  "simc_max_profilesets": 15,
+  "simc_profiles_by_spec": {
+    "266": "pilou.simc"
+  },
   "ui_lang": "fr",
   "web_url": "",
   "wow_dir": "C:\\Apps\\World of Warcraft\\_retail_"

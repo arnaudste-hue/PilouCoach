@@ -10,8 +10,8 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([460.0, 380.0])
-            .with_min_inner_size([400.0, 260.0])
+            .with_inner_size([520.0, 410.0])
+            .with_min_inner_size([440.0, 300.0])
             .with_title("PilouCoach — Contrôle"),
         ..Default::default()
     };

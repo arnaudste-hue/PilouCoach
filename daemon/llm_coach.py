@@ -20,19 +20,22 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LOCAL_MODEL = "local"
-PROMPT_VERSION = 4
+PROMPT_VERSION = 5
 
 STRICT_SYSTEM_PROMPT = (
     "Tu es un coach WoW direct, factuel et concis. 0 blabla, 0 introduction, 0 conclusion.\n"
     "Regle absolue 1 : les sorts bloques par manque de ressource, recharge (CD) ou spell-queue ne coutent PAS de GCD ; "
     "ne les qualifie JAMAIS d'erreur et ne conseille JAMAIS d'attendre avant d'appuyer sur une touche.\n"
     "Regle absolue 2 (APL & cible) : compare UNIQUEMENT a la reference APL SimC fournie (reference.fight_style, "
-    "reference.desired_targets, reference.casts_per_min, reference.top_actions) et respecte scenario_hint / target.\n"
+    "reference.desired_targets, reference.casts_per_min, reference.top_actions, simc_ref_meta) et respecte scenario_hint / target.\n"
     "Si le pull est en AoE (scenario_hint='aoe' ou cible 'degats de zone') et que la sim est monocible (ou inversement), "
     "signale cet ecart de scenario et ne conseille JAMAIS d'arreter un sort AoE comme si c'etait du monocible.\n"
+    "Regle absolue 3 (Talents & build) : ne conseille JAMAIS d'ajouter ou lancer un sort marque status='not_talented' dans deltas_cpm "
+    "ou type='build_diff' dans timeline_comparison.deltas. Si simc_ref_meta.source='generic_simc' ou si le build_hash differe, "
+    "ne traite JAMAIS un ecart de build comme une erreur d'execution.\n"
     "Base ton diagnostic strictement sur : (a) les vrais temps morts joueur (>1.6s hors casts longs/debut/fin, "
     "by_phase et top 5 largest avec t, dur, from->to), (b) casts_canceled et interrupts, "
-    "et (c) l'ecart de cadence/repartition des sorts (casts_per_min, spell_summary) vs reference SimC.\n"
+    "et (c) l'ecart de cadence/repartition des sorts (casts_per_min, deltas_cpm, timeline_comparison) vs reference SimC.\n"
     "Reponds en francais en 3 a 5 lignes maximum :\n"
     "1) Diagnostic rotation & cadence vs SimC (1 ligne)\n"
     "2) Vrai defaut d'execution (temps morts / cancels / interrupts) a corriger (1 ligne)\n"
@@ -334,19 +337,38 @@ def save_external_ai_prompt(
     out_path = out_dir / f"{safe_type}_{safe_ts}.md"
 
     ref = compact_payload.get("reference") if isinstance(compact_payload.get("reference"), dict) else {}
+    ref_meta = compact_payload.get("simc_ref_meta") if isinstance(compact_payload.get("simc_ref_meta"), dict) else {}
+    talent_info = compact_payload.get("talent_info") if isinstance(compact_payload.get("talent_info"), dict) else {}
+    timeline = compact_payload.get("timeline_comparison") if isinstance(compact_payload.get("timeline_comparison"), dict) else {}
+
     ref_line = "N/A"
     if ref:
-        src = ref.get("source", "?")
-        fs = ref.get("fight_style") or "?"
-        dt = ref.get("desired_targets")
+        src = ref_meta.get("source") or ref.get("source", "?")
+        fs = ref_meta.get("fight_style") or ref.get("fight_style") or "?"
+        dt = ref_meta.get("desired_targets", ref.get("desired_targets"))
         ver = ref.get("simc_version") or "?"
-        ref_line = f"{src} | fight_style={fs} | desired_targets={dt} | simc={ver} | cpm={ref.get('casts_per_min', '?')}"
+        bhash = ref_meta.get("build_hash") or "generic"
+        ref_line = f"{src} (build={bhash}) | fight_style={fs} | desired_targets={dt} | simc={ver} | cpm={ref.get('casts_per_min', '?')}"
+
+    talent_line = f"spec_id={talent_info.get('spec_id', '?')} | build_hash={talent_info.get('build_hash') or '?'} | talents_actifs={talent_info.get('talent_spell_count', 0)}"
+
+    timeline_md: list[str] = []
+    if timeline:
+        deltas = timeline.get("deltas") if isinstance(timeline.get("deltas"), list) else []
+        if deltas:
+            timeline_md.extend(["", "## Timeline pratique vs théorique (écarts notables)", ""])
+            for d in deltas[:10]:
+                if isinstance(d, dict):
+                    timeline_md.append(
+                        f"- `{d.get('type', '?')}` @ `{d.get('at_s', 0)}s` (Δ `{d.get('delta_s', 0)}s`) : {d.get('detail', '')}"
+                    )
 
     payload_pretty = json.dumps(compact_payload, ensure_ascii=False, indent=2)
     sections = [
         f"# Analyse PilouCoach — {safe_type} ({ended_at or datetime.now().isoformat(timespec='seconds')})",
         "",
         f"- **Type de log** : {safe_type}",
+        f"- **Personnage / Build** : {compact_payload.get('char_name', '?')} ({talent_line})",
         f"- **Cible** : {compact_payload.get('target', '?')}",
         f"- **Scénario détecté** : {compact_payload.get('scenario_hint', 'unknown')}",
         f"- **Référence APL SimC** : {ref_line}",
@@ -356,6 +378,7 @@ def save_external_ai_prompt(
         STRICT_SYSTEM_PROMPT,
         "",
         "*(Vérifie explicitement les dernières APL en vigueur pour cette spécialisation et ce nombre de cibles avant de conclure.)*",
+        *timeline_md,
         "",
         "## Données compactes du pull (JSON)",
         "",
@@ -396,6 +419,9 @@ def save_gemini_analysis_file(
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "pull_hash": pull_hash,
         "system_prompt": STRICT_SYSTEM_PROMPT,
+        "talent_info": compact_payload.get("talent_info"),
+        "simc_ref_meta": compact_payload.get("simc_ref_meta"),
+        "timeline_comparison": compact_payload.get("timeline_comparison"),
         "compact_payload": compact_payload,
         "coach_summary_text": coach_summary_text,
         "llm": llm_result,

@@ -49,6 +49,18 @@ impl CoachPaths {
             self.root.join(p)
         }
     }
+
+    pub fn resolved_web_dir(&self, cfg: &ConfigForm) -> PathBuf {
+        let raw = cfg.web_dir.trim();
+        if !raw.is_empty() {
+            self.resolve_relative(raw)
+        } else {
+            self.root
+                .parent()
+                .unwrap_or(&self.root)
+                .join("PilouCoachWeb")
+        }
+    }
 }
 
 fn is_project_root(dir: &Path) -> bool {
@@ -81,6 +93,7 @@ fn detect_project_root() -> PathBuf {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigForm {
     pub web_url: String,
+    pub web_dir: String,
     pub wow_dir: String,
     pub combat_log: String,
     pub saved_vars: String,
@@ -109,6 +122,7 @@ impl ConfigForm {
             }
         };
         get_str("web_url", &mut form.web_url);
+        get_str("web_dir", &mut form.web_dir);
         get_str("wow_dir", &mut form.wow_dir);
         get_str("combat_log", &mut form.combat_log);
         get_str("saved_vars", &mut form.saved_vars);
@@ -130,12 +144,16 @@ impl ConfigForm {
             None => serde_json::Map::new(),
         };
 
+        let has_web_dir = map.contains_key("web_dir");
         let has_llm_endpoint = map.contains_key("llm_endpoint");
         let has_llm_api_key = map.contains_key("llm_api_key");
         let mut set = |k: &str, v: &str| {
             map.insert(k.to_string(), serde_json::Value::String(v.trim().to_string()));
         };
         set("web_url", &self.web_url);
+        if !self.web_dir.trim().is_empty() || has_web_dir {
+            set("web_dir", &self.web_dir);
+        }
         set("wow_dir", &self.wow_dir);
         set("combat_log", &self.combat_log);
         set("saved_vars", &self.saved_vars);

@@ -10,7 +10,41 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-DUMMY_KEYWORDS = ("dummy", "mannequin", "training")
+DUMMY_KEYWORDS = ("dummy", "mannequin", "training", "golem", "poteau")
+AOE_TARGET_KEYWORDS = ("zone", "aoe", "cleave", "multi", "pack", "group")
+BLOODLUST_SPELL_IDS = {
+    2825,    # Bloodlust
+    32182,   # Heroism
+    80353,   # Time Warp
+    264667,  # Primal Rage
+    390386,  # Fury of the Aspects
+    466904,  # Harrier's Cry
+    178207,  # Drums of Fury
+    230935,  # Drums of the Mountain
+    256740,  # Drums of the Maelstrom
+    309658,  # Drums of Deathly Ferocity
+    381301,  # Feral Hide Drums
+    444257,  # Thunderous Drums
+}
+RAID_BUFF_SPELL_IDS: dict[int, str] = {
+    1459: "arcane_intellect",
+    21562: "power_word_fortitude",
+    6673: "battle_shout",
+    1126: "mark_of_the_wild",
+    381748: "blessing_of_the_bronze",
+    462854: "skyfury",
+    1490: "chaos_brand",
+    158486: "chaos_brand",
+    81326: "mystic_touch",
+    255283: "mystic_touch",
+    382024: "hunters_mark",
+    383005: "hunters_mark",
+    387401: "hunters_mark",
+}
+FLASK_AURA_KEYWORDS = ("flask of ", "phial of ", "flacon de ", "flacon d'", "flacon d’")
+FOOD_AURA_KEYWORDS = ("well fed", "bien nourri")
+POTION_AURA_KEYWORDS = ("potion of ", "tempered potion", "combat potion", "potion de ", "potion d'", "potion d’", "potion tempérée")
+AUGMENT_AURA_KEYWORDS = ("draconic augmentation", "crystallized augmentation", "augment rune", "augmentation draconique", "augmentation cristallisée")
 DAMAGE_EVENTS = {
     "SPELL_DAMAGE",
     "SPELL_PERIODIC_DAMAGE",
@@ -198,17 +232,28 @@ def classify_cast_failure(failed_type: str) -> str:
     return "other"
 
 
+def extract_char_name(name: str) -> str:
+    """Return character base name without realm/region suffix."""
+    if not name or name == "nil":
+        return ""
+    return name.split("-", 1)[0].strip()
+
+
 class PoteauTracker:
-    """Tracks dummy (poteau) pulls for Piloufä/Pilou from WoWCombatLog*.txt lines."""
+    """Tracks dummy (poteau) pulls from WoWCombatLog*.txt lines with optional player auto-detection."""
 
     def __init__(
         self,
-        player_name: str = "Piloufä",
+        player_name: str | None = None,
         idle_timeout_s: float = 6.0,
         gcd_gap_threshold_s: float = 1.6,
         min_hits: int = 1,
+        spec_id: int | None = None,
+        char_name: str | None = None,
     ) -> None:
-        self.player_name = player_name
+        cleaned = (player_name or "").strip()
+        self.auto_detect_player: bool = (not cleaned) or (cleaned.lower() == "auto")
+        self.player_name: str = "" if self.auto_detect_player else cleaned
         self.idle_timeout_s = idle_timeout_s
         self.gcd_gap_threshold_s = gcd_gap_threshold_s
         self.min_hits = min_hits
@@ -216,7 +261,15 @@ class PoteauTracker:
         # Persists across pulls so pre-summoned pets/demons stay attributed.
         self.player_guid: str | None = None
         self.owned_guids: set[str] = set()
-        self.source_name: str = self.player_name
+        self.combatant_specs: dict[str, int] = {}
+        self.spec_id: int | None = spec_id
+        self.source_name: str = self.player_name or (char_name or "")
+        self.char_name: str = extract_char_name(char_name or self.player_name)
+        # Persists across pulls so pre-pull flasks/food/raid buffs remain known.
+        self.persistent_raid_buffs: set[str] = set()
+        self.persistent_flask: bool = False
+        self.persistent_food: bool = False
+        self.persistent_augment: bool = False
         self._reset_pull()
 
     def _reset_pull(self) -> None:
@@ -242,6 +295,15 @@ class PoteauTracker:
         self.failed_reasons: Counter[str] = Counter()
         self.actionable_failed_reasons: Counter[str] = Counter()
         self.target_counts: Counter[str] = Counter()
+        self.target_damage_by_guid: Counter[str] = Counter()
+        self.target_hits_by_guid: Counter[str] = Counter()
+        self.target_names_by_guid: dict[str, str] = {}
+        self.pull_bloodlust: bool = False
+        self.pull_raid_buffs: set[str] = set(self.persistent_raid_buffs)
+        self.pull_flask: bool = self.persistent_flask
+        self.pull_food: bool = self.persistent_food
+        self.pull_potion: bool = False
+        self.pull_augment: bool = self.persistent_augment
         # True player dead-time tracking (excludes active cast time, pre-pull and end tail).
         self.in_cast: bool = False
         self.in_channel: bool = False
@@ -250,13 +312,44 @@ class PoteauTracker:
         self.last_player_spell: str = ""
         self.first_player_cast_ts: float | None = None
         self.last_player_cast_ts: float | None = None
+        self.last_active_ts: float = 0.0
+        # Snapshot of damage metrics at the most recent active player cast so trailing
+        # pet/DoT ticks do not artificially inflate duration or lower DPS/CPM.
+        self._active_snapshot: dict[str, Any] | None = None
         self.raw_dead_gaps: list[tuple[float, float, str, str]] = []
+        self.cast_timeline: list[tuple[float, int | None, str]] = []
+
+    def _record_active_snapshot(self) -> None:
+        self._active_snapshot = {
+            "total_damage": self.total_damage,
+            "hits": self.hits,
+            "pet_hits": self.pet_hits,
+            "target_damage_by_guid": Counter(self.target_damage_by_guid),
+            "target_hits_by_guid": Counter(self.target_hits_by_guid),
+            "target_names_by_guid": dict(self.target_names_by_guid),
+            "target_counts": Counter(self.target_counts),
+        }
+
+    def _set_active_player(self, guid: str, name: str) -> None:
+        if self.player_guid and guid != self.player_guid:
+            self.owned_guids.clear()
+        self.player_guid = guid
+        if name and name != "nil":
+            self.source_name = name
+            extracted = extract_char_name(name)
+            if extracted:
+                self.char_name = extracted
+        spec_from_log = self.combatant_specs.get(guid)
+        if spec_from_log is not None:
+            self.spec_id = spec_from_log
 
     def _is_player_name(self, name: str) -> bool:
         if not name or name == "nil":
             return False
         base_name = name.split("-", 1)[0].strip().lower()
         target = self.player_name.strip().lower()
+        if not target:
+            return False
         return base_name == target or base_name.startswith(target)
 
     def _is_player_or_owned(self, src_guid: str, src_name: str) -> tuple[bool, bool]:
@@ -275,22 +368,33 @@ class PoteauTracker:
         return any(kw in lower for kw in DUMMY_KEYWORDS)
 
     def _build_summary(self) -> dict[str, Any] | None:
-        if not self.active or (self.hits < self.min_hits and not self.cast_times):
+        if not self.active or not self.cast_times or (self.hits < self.min_hits and not self.cast_times):
             self._reset_pull()
             return None
 
-        duration = max(0.0, self.last_event_ts - self.start_ts)
+        # Combat window starts at the first active player cast and ends at the last
+        # active player cast, excluding trailing pet/DoT ticks.
+        window_start = self.first_player_cast_ts if self.first_player_cast_ts is not None else self.start_ts
+        window_end = self.last_player_cast_ts if self.last_player_cast_ts is not None else self.last_event_ts
+        duration = max(0.0, window_end - window_start)
         effective_duration = duration if duration > 0 else 1.0
-        dps = self.total_damage / effective_duration
+
+        snap = self._active_snapshot if self.last_player_cast_ts is not None else None
+        total_damage = int(snap["total_damage"]) if snap else self.total_damage
+        hits = int(snap["hits"]) if snap else self.hits
+        pet_hits = int(snap["pet_hits"]) if snap else self.pet_hits
+        t_dmg_map: Counter[str] = snap["target_damage_by_guid"] if snap else self.target_damage_by_guid
+        t_hits_map: Counter[str] = snap["target_hits_by_guid"] if snap else self.target_hits_by_guid
+        t_names_map: dict[str, str] = snap["target_names_by_guid"] if snap else self.target_names_by_guid
+        t_counts_map: Counter[str] = snap["target_counts"] if snap else self.target_counts
+        dps = total_damage / effective_duration
 
         gap_events: list[dict[str, Any]] = []
         by_phase = {"debut": 0, "milieu": 0, "fin": 0}
         by_quarter = {"0-25%": 0, "25-50%": 0, "50-75%": 0, "75-100%": 0}
         by_severity = {"1.6-2.5s": 0, "2.5-4.0s": 0, ">=4.0s": 0}
 
-        window_start = self.first_player_cast_ts if self.first_player_cast_ts is not None else self.start_ts
-        window_end = self.last_player_cast_ts if self.last_player_cast_ts is not None else self.last_event_ts
-        window_duration = max(0.0, window_end - window_start)
+        window_duration = duration
         phase_denom = window_duration if window_duration > 0.0 else effective_duration
 
         gcd_gaps_gt = 0
@@ -341,7 +445,52 @@ class PoteauTracker:
             "largest": gap_events_largest,
         }
 
-        primary_target = self.target_counts.most_common(1)[0][0] if self.target_counts else "Unknown Dummy"
+        # Determine primary target and ST/AoE scenario from actual damage distribution.
+        target_breakdown: list[dict[str, Any]] = []
+        primary_target = "Unknown Dummy"
+        scenario_hint = "unknown"
+        if t_dmg_map and total_damage > 0:
+            sorted_targets = t_dmg_map.most_common()
+            top_guid, top_dmg = sorted_targets[0]
+            primary_target = t_names_map.get(top_guid) or (
+                t_counts_map.most_common(1)[0][0] if t_counts_map else "Unknown Dummy"
+            )
+            primary_share = top_dmg / total_damage
+            significant_targets = sum(
+                1 for _, dmg in sorted_targets if (dmg / total_damage) >= 0.10
+            )
+            scenario_hint = "aoe" if (significant_targets >= 2 or primary_share < 0.75) else "st"
+            for t_guid, t_dmg in sorted_targets[:6]:
+                target_breakdown.append(
+                    {
+                        "name": t_names_map.get(t_guid, "Unknown Dummy"),
+                        "hits": int(t_hits_map.get(t_guid, 0)),
+                        "damage": int(t_dmg),
+                        "pct": round((t_dmg / total_damage) * 100.0, 2),
+                    }
+                )
+        elif t_counts_map:
+            primary_target = t_counts_map.most_common(1)[0][0]
+            target_lower = primary_target.lower()
+            scenario_hint = "aoe" if any(kw in target_lower for kw in AOE_TARGET_KEYWORDS) else "st"
+
+        buffs_detected: dict[str, Any] = {
+            "bloodlust": bool(self.pull_bloodlust),
+            "flask": bool(self.pull_flask),
+            "food": bool(self.pull_food),
+            "potion": bool(self.pull_potion),
+            "augmentation": bool(self.pull_augment),
+            "temporary_enchant": False,
+            "raid_buffs": sorted(self.pull_raid_buffs),
+        }
+        cast_events = [
+            {
+                "t": round(max(0.0, ts - window_start), 2),
+                "id": sid,
+                "name": sname,
+            }
+            for ts, sid, sname in self.cast_timeline[:250]
+        ]
         top_casts = [
             {"spell": spell, "count": count}
             for spell, count in self.cast_counts.most_common(10)
@@ -364,18 +513,29 @@ class PoteauTracker:
             "other": int(self.failed_categories.get("other", 0)),
         }
 
+        resolved_char_name = self.char_name or extract_char_name(self.source_name)
+        resolved_spec_id = (
+            self.spec_id
+            if self.spec_id is not None
+            else (self.combatant_specs.get(self.player_guid) if self.player_guid else None)
+        )
         summary: dict[str, Any] = {
             "mode": "poteau",
-            "player": self.source_name,
+            "player": self.source_name or resolved_char_name,
+            "char_name": resolved_char_name,
+            "spec_id": resolved_spec_id,
             "player_guid": self.player_guid,
             "target": primary_target,
-            "started_at": datetime.fromtimestamp(self.start_ts).isoformat(timespec="seconds"),
-            "ended_at": datetime.fromtimestamp(self.last_event_ts).isoformat(timespec="seconds"),
+            "scenario_hint": scenario_hint,
+            "target_breakdown": target_breakdown,
+            "buffs_detected": buffs_detected,
+            "started_at": datetime.fromtimestamp(window_start).isoformat(timespec="seconds"),
+            "ended_at": datetime.fromtimestamp(window_end).isoformat(timespec="seconds"),
             "duration_s": round(duration, 2),
-            "total_damage": self.total_damage,
+            "total_damage": total_damage,
             "dps": round(dps, 1),
-            "hits": self.hits,
-            "pet_hits": self.pet_hits,
+            "hits": hits,
+            "pet_hits": pet_hits,
             "owned_guids_count": len(self.owned_guids),
             "summons": self.summon_count,
             "casts": len(self.cast_times),
@@ -392,6 +552,7 @@ class PoteauTracker:
             "gap_distribution": gap_distribution,
             "spell_summary": spell_summary,
             "top_casts": top_casts,
+            "cast_events": cast_events,
         }
         if self.actionable_failed_reasons:
             summary["failed_reasons"] = [
@@ -408,15 +569,86 @@ class PoteauTracker:
         ts, fields = parsed
         event = fields[0]
 
+        if event == "COMBATANT_INFO":
+            unit_guid = fields[1] if len(fields) > 1 else ""
+            spec_raw = fields[24] if len(fields) > 24 else ""
+            parsed_spec = _parse_int(spec_raw)
+            if unit_guid.startswith("Player-") and parsed_spec and parsed_spec > 0:
+                self.combatant_specs[unit_guid] = parsed_spec
+                if self.player_guid and unit_guid == self.player_guid:
+                    self.spec_id = parsed_spec
+            return None
+
         src_guid = fields[1]
         src_name = fields[2]
         dst_guid = fields[5]
         dst_name = fields[6]
 
-        # Capture player_guid as soon as any line matches the player prefix.
-        if self._is_player_name(src_name) and src_guid.startswith("Player-"):
-            self.player_guid = src_guid
-            self.source_name = src_name
+        # Capture or auto-detect the active player GUID/name.
+        if src_guid.startswith("Player-") and src_name and src_name != "nil":
+            if self.auto_detect_player:
+                if event == "SPELL_CAST_FAILED":
+                    if not self.player_guid or (not self.active and src_guid != self.player_guid):
+                        self._set_active_player(src_guid, src_name)
+                elif self.player_guid is None and self._is_dummy(dst_name) and (
+                    event in DAMAGE_EVENTS or event in {"SPELL_CAST_START", "SPELL_CAST_SUCCESS"}
+                ):
+                    self._set_active_player(src_guid, src_name)
+                elif self.player_guid == src_guid:
+                    self._set_active_player(src_guid, src_name)
+            elif self._is_player_name(src_name):
+                self._set_active_player(src_guid, src_name)
+
+        # Track player buffs / consumables / bloodlust / raid buffs (pre-pull and in-pull).
+        if event in {"SPELL_AURA_APPLIED", "SPELL_AURA_REFRESH", "SPELL_AURA_APPLIED_DOSE"}:
+            is_player_dst = (self.player_guid and dst_guid == self.player_guid) or self._is_player_name(dst_name)
+            spell_id_aura = _parse_int(fields[9]) if len(fields) > 9 else None
+            spell_name_aura = (fields[10] if len(fields) > 10 else "").strip().lower()
+            if is_player_dst:
+                if spell_id_aura in BLOODLUST_SPELL_IDS and self.active:
+                    self.pull_bloodlust = True
+                raid_buff_key = RAID_BUFF_SPELL_IDS.get(spell_id_aura) if spell_id_aura is not None else None
+                if raid_buff_key and raid_buff_key not in {"chaos_brand", "mystic_touch", "hunters_mark"}:
+                    self.persistent_raid_buffs.add(raid_buff_key)
+                    if self.active:
+                        self.pull_raid_buffs.add(raid_buff_key)
+                if spell_name_aura:
+                    if any(kw in spell_name_aura for kw in FLASK_AURA_KEYWORDS):
+                        self.persistent_flask = True
+                        if self.active:
+                            self.pull_flask = True
+                    elif any(kw in spell_name_aura for kw in FOOD_AURA_KEYWORDS):
+                        self.persistent_food = True
+                        if self.active:
+                            self.pull_food = True
+                    elif any(kw in spell_name_aura for kw in POTION_AURA_KEYWORDS) and self.active:
+                        self.pull_potion = True
+                    elif any(kw in spell_name_aura for kw in AUGMENT_AURA_KEYWORDS):
+                        self.persistent_augment = True
+                        if self.active:
+                            self.pull_augment = True
+            elif self.active and self._is_dummy(dst_name) and spell_id_aura in RAID_BUFF_SPELL_IDS:
+                debuff_key = RAID_BUFF_SPELL_IDS[spell_id_aura]
+                if debuff_key in {"chaos_brand", "mystic_touch", "hunters_mark"}:
+                    self.pull_raid_buffs.add(debuff_key)
+            return None
+
+        if event == "SPELL_AURA_REMOVED":
+            is_player_dst = (self.player_guid and dst_guid == self.player_guid) or self._is_player_name(dst_name)
+            if is_player_dst:
+                spell_id_aura = _parse_int(fields[9]) if len(fields) > 9 else None
+                spell_name_aura = (fields[10] if len(fields) > 10 else "").strip().lower()
+                raid_buff_key = RAID_BUFF_SPELL_IDS.get(spell_id_aura) if spell_id_aura is not None else None
+                if raid_buff_key:
+                    self.persistent_raid_buffs.discard(raid_buff_key)
+                if spell_name_aura:
+                    if any(kw in spell_name_aura for kw in FLASK_AURA_KEYWORDS):
+                        self.persistent_flask = False
+                    elif any(kw in spell_name_aura for kw in FOOD_AURA_KEYWORDS):
+                        self.persistent_food = False
+                    elif any(kw in spell_name_aura for kw in AUGMENT_AURA_KEYWORDS):
+                        self.persistent_augment = False
+            return None
 
         # Track interrupts targeting the player while a pull is active.
         if event == "SPELL_INTERRUPT" and self.active:
@@ -507,7 +739,8 @@ class PoteauTracker:
             return None
 
         finished: dict[str, Any] | None = None
-        if self.active and (ts - self.last_event_ts) > self.idle_timeout_s:
+        idle_ref_ts = self.last_active_ts if self.last_active_ts > 0.0 else self.last_event_ts
+        if self.active and (ts - idle_ref_ts) > self.idle_timeout_s:
             finished = self._build_summary()
 
         is_ours, is_pet = self._is_player_or_owned(src_guid, src_name)
@@ -529,6 +762,11 @@ class PoteauTracker:
         if not self.active:
             self.active = True
             self.start_ts = ts
+            self.last_active_ts = ts
+            self.pull_raid_buffs = set(self.persistent_raid_buffs)
+            self.pull_flask = self.persistent_flask
+            self.pull_food = self.persistent_food
+            self.pull_augment = self.persistent_augment
 
         self.last_event_ts = ts
         self.last_wall_ts = now
@@ -540,6 +778,11 @@ class PoteauTracker:
             amount = _extract_damage_amount(event, fields)
             self.total_damage += amount
             self.hits += 1
+            if dst_guid:
+                self.target_damage_by_guid[dst_guid] += amount
+                self.target_hits_by_guid[dst_guid] += 1
+                if dst_name:
+                    self.target_names_by_guid[dst_guid] = dst_name
             if is_pet:
                 self.pet_hits += 1
         elif event == "SPELL_CAST_START":
@@ -559,6 +802,8 @@ class PoteauTracker:
             if self.first_player_cast_ts is None:
                 self.first_player_cast_ts = ts
             self.last_player_cast_ts = ts
+            self.last_active_ts = ts
+            self._record_active_snapshot()
         elif event == "SPELL_CAST_SUCCESS":
             spell_id = _parse_int(fields[9]) if len(fields) > 9 else None
             spell_name = fields[10] if len(fields) > 10 else "Unknown"
@@ -579,12 +824,15 @@ class PoteauTracker:
             self.cast_times.append(ts)
             self.cast_counts[spell_name] += 1
             self.spell_counts[(spell_id, spell_name)] += 1
+            self.cast_timeline.append((ts, spell_id, spell_name))
             if self.first_player_cast_ts is None:
                 self.first_player_cast_ts = ts
             self.last_player_cast_ts = ts
+            self.last_active_ts = ts
             if not self.in_channel:
                 self.last_player_busy_end = ts
                 self.last_player_spell = spell_name
+            self._record_active_snapshot()
 
         return finished
 
@@ -602,10 +850,17 @@ class PoteauTracker:
 
 def parse_file_full(
     log_path: Path,
-    player_name: str = "Piloufä",
+    player_name: str | None = None,
     idle_timeout_s: float = 6.0,
+    spec_id: int | None = None,
+    char_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    tracker = PoteauTracker(player_name=player_name, idle_timeout_s=idle_timeout_s)
+    tracker = PoteauTracker(
+        player_name=player_name,
+        idle_timeout_s=idle_timeout_s,
+        spec_id=spec_id,
+        char_name=char_name,
+    )
     sessions: list[dict[str, Any]] = []
     with log_path.open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
@@ -624,8 +879,8 @@ def main() -> None:
     parser.add_argument(
         "--player",
         type=str,
-        default="Piloufä",
-        help="Prefixe du personnage suivi (defaut: Piloufä)",
+        default=None,
+        help="Prefixe du personnage suivi (defaut: auto-detection)",
     )
     parser.add_argument(
         "--idle-timeout",

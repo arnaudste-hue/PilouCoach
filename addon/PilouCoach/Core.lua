@@ -3,7 +3,7 @@ PilouCoachCharDB = PilouCoachCharDB or { bags = {}, updatedAt = 0 }
 PilouCoachData = PilouCoachData or { generatedAt = 0, meta = { mode = "passthrough", generatedAt = "" }, debrief = "", items = {} }
 
 local STRAT_ORDER = { "default", "test", "st", "aoe" }
-local PLAYER_NAME = PilouCoachDB.player or "Pilou"
+local PLAYER_NAME = PilouCoachDB.player or ""
 
 local LOCALES = {
     fr = {
@@ -16,7 +16,17 @@ local LOCALES = {
         last_pull_none = "Dernier pull : —",
         debrief_none = "Coach : —",
         debrief_fmt = "Coach : %s",
-        auto_log = "|cff00ff88PilouCoach|r Auto-combatlog active sur poteau.",
+        auto_log = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Auto-combatlog active sur poteau.",
+        log_on_msg = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Combatlog |cff00ff88ON|r.",
+        log_off_msg = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Combatlog |cffcc5555OFF|r.",
+        log_info_on = "Log: |cff00ff88ON|r %s",
+        log_info_off = "Log: |cffcc5555OFF|r",
+        log_info_off_at = "Log: |cffcc5555OFF|r (%s)",
+        dummy_start_msg = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Combat poteau demarre (%s).",
+        dummy_end_msg = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Combat poteau termine (%s).",
+        dummy_timer_live = "|cff00ff88Poteau %s|r",
+        dummy_timer_last = "Poteau: %s",
+        dummy_timer_none = "Poteau: —",
         scan_done = "|cff00ff88PilouCoach|r Sacs scannes : %d item(s) simulables.",
         scan_reload = "|cff00ff88PilouCoach|r Sacs scannes (%d items). Fais /reload pour ecrire SavedVariables.",
         strat_msg = "|cff00ff88PilouCoach|r Strat (%s) : %s",
@@ -35,7 +45,17 @@ local LOCALES = {
         last_pull_none = "Last pull: —",
         debrief_none = "Coach: —",
         debrief_fmt = "Coach: %s",
-        auto_log = "|cff00ff88PilouCoach|r Auto-combatlog enabled on dummy.",
+        auto_log = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Auto-combatlog enabled on dummy.",
+        log_on_msg = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Combatlog |cff00ff88ON|r.",
+        log_off_msg = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Combatlog |cffcc5555OFF|r.",
+        log_info_on = "Log: |cff00ff88ON|r %s",
+        log_info_off = "Log: |cffcc5555OFF|r",
+        log_info_off_at = "Log: |cffcc5555OFF|r (%s)",
+        dummy_start_msg = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Dummy combat started (%s).",
+        dummy_end_msg = "|cff8899aa[%s]|r |cff00ff88PilouCoach|r Dummy combat ended (%s).",
+        dummy_timer_live = "|cff00ff88Dummy %s|r",
+        dummy_timer_last = "Dummy: %s",
+        dummy_timer_none = "Dummy: —",
         scan_done = "|cff00ff88PilouCoach|r Bags scanned: %d simulatable item(s).",
         scan_reload = "|cff00ff88PilouCoach|r Bags scanned (%d items). Run /reload to flush SavedVariables.",
         strat_msg = "|cff00ff88PilouCoach|r Strat (%s): %s",
@@ -72,6 +92,108 @@ local function SyncClientContext()
         PilouCoachCharDB.instanceType = instanceType or "none"
         PilouCoachCharDB.difficultyID = difficultyID or 0
     end
+end
+
+local function ComputeShortHash(input)
+    if type(input) ~= "string" or input == "" then
+        return ""
+    end
+    -- Deterministic 32-bit FNV-1a hash (pure Lua 5.1 safe, no bit library required)
+    local h = 2166136261
+    for i = 1, #input do
+        local b = string.byte(input, i)
+        -- XOR approximation is unnecessary; use rolling prime multiply mod 2^32
+        h = (h * 16777619 + b) % 4294967296
+    end
+    return string.format("%08x", h)
+end
+
+local function ResolveActiveSpecID()
+    if GetSpecialization and GetSpecializationInfo then
+        local specIndex = GetSpecialization()
+        if specIndex then
+            local specID = GetSpecializationInfo(specIndex)
+            if type(specID) == "number" and specID > 0 then
+                return specID
+            end
+        end
+    end
+    return nil
+end
+
+local function CollectTalentSpellIDs(configID)
+    local seen = {}
+    local ids = {}
+    if not (C_Traits and C_Traits.GetConfigInfo and C_Traits.GetTreeNodes and C_Traits.GetNodeInfo and C_Traits.GetEntryInfo and C_Traits.GetDefinitionInfo) then
+        return ids
+    end
+    local configInfo = C_Traits.GetConfigInfo(configID)
+    if not configInfo or type(configInfo.treeIDs) ~= "table" then
+        return ids
+    end
+    for _, treeID in ipairs(configInfo.treeIDs) do
+        local nodes = C_Traits.GetTreeNodes(treeID)
+        if type(nodes) == "table" then
+            for _, nodeID in ipairs(nodes) do
+                local nodeInfo = C_Traits.GetNodeInfo(configID, nodeID)
+                if nodeInfo and type(nodeInfo.activeRank) == "number" and nodeInfo.activeRank > 0 then
+                    local entryID = nodeInfo.activeEntry and nodeInfo.activeEntry.entryID
+                    if entryID then
+                        local entryInfo = C_Traits.GetEntryInfo(configID, entryID)
+                        if entryInfo and entryInfo.definitionID then
+                            local defInfo = C_Traits.GetDefinitionInfo(entryInfo.definitionID)
+                            local spellID = defInfo and (defInfo.spellID or defInfo.overriddenSpellID)
+                            if type(spellID) == "number" and spellID > 0 and not seen[spellID] then
+                                seen[spellID] = true
+                                table.insert(ids, spellID)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(ids)
+    return ids
+end
+
+local function SyncTalentLoadout()
+    local specID = ResolveActiveSpecID()
+    if specID then
+        PilouCoachCharDB.spec_id = specID
+    end
+
+    local talentString = ""
+    local spellIDs = {}
+    if C_ClassTalents and C_ClassTalents.GetActiveConfigID and C_Traits then
+        local configID = C_ClassTalents.GetActiveConfigID()
+        if configID then
+            if C_Traits.GenerateImportString then
+                local ok, generated = pcall(C_Traits.GenerateImportString, configID)
+                if ok and type(generated) == "string" then
+                    talentString = generated
+                end
+            end
+            local okIds, collected = pcall(CollectTalentSpellIDs, configID)
+            if okIds and type(collected) == "table" then
+                spellIDs = collected
+            end
+        end
+    end
+
+    PilouCoachCharDB.talent_string = talentString
+    PilouCoachCharDB.talent_spell_ids = spellIDs
+
+    local hashSeed = tostring(PilouCoachCharDB.spec_id or 0) .. ":" .. talentString
+    if talentString == "" and #spellIDs > 0 then
+        local parts = {}
+        for _, sid in ipairs(spellIDs) do
+            table.insert(parts, tostring(sid))
+        end
+        hashSeed = tostring(PilouCoachCharDB.spec_id or 0) .. ":" .. table.concat(parts, ",")
+    end
+    PilouCoachCharDB.build_hash = (talentString ~= "" or #spellIDs > 0) and ComputeShortHash(hashSeed) or ""
+    PilouCoachCharDB.updatedAt = time()
 end
 
 local CLASS_ARMOR_TYPE = {
@@ -142,6 +264,86 @@ local function FormatCompactNumber(value)
         return string.format("%.1fk", value / 1000)
     end
     return string.format("%.0f", value)
+end
+
+local function FormatClock(epoch)
+    if type(date) == "function" then
+        if epoch then
+            return date("%H:%M:%S", epoch)
+        end
+        return date("%H:%M:%S")
+    end
+    return "--:--:--"
+end
+
+local function FormatDuration(seconds)
+    if type(seconds) ~= "number" or seconds < 0 then
+        seconds = 0
+    end
+    local mins = math.floor(seconds / 60)
+    local secs = seconds - (mins * 60)
+    return string.format("%02d:%04.1f", mins, secs)
+end
+
+local logState = {
+    active = false,
+    startedClock = "",
+    startedEpoch = 0,
+    stoppedClock = "",
+    stoppedEpoch = 0,
+}
+
+local dummyCombat = {
+    active = false,
+    startTime = 0,
+    startEpoch = 0,
+    startClock = "",
+    target = "",
+    lastDuration = nil,
+    lastStartClock = "",
+    lastEndClock = "",
+}
+
+local function SyncLogState(announce)
+    local current = LoggingCombat and LoggingCombat() or false
+    if current == logState.active then
+        return false
+    end
+    local nowClock = FormatClock()
+    local nowEpoch = time()
+    logState.active = current
+    if current then
+        logState.startedClock = nowClock
+        logState.startedEpoch = nowEpoch
+        PilouCoachCharDB.lastLogEvent = {
+            state = "on",
+            clock = nowClock,
+            epoch = nowEpoch,
+        }
+        if announce then
+            print(string.format(L("log_on_msg"), nowClock))
+        end
+    else
+        logState.stoppedClock = nowClock
+        logState.stoppedEpoch = nowEpoch
+        PilouCoachCharDB.lastLogEvent = {
+            state = "off",
+            clock = nowClock,
+            epoch = nowEpoch,
+        }
+        if announce then
+            print(string.format(L("log_off_msg"), nowClock))
+        end
+    end
+    return true
+end
+
+local function SetLoggingCombat(enabled, announce)
+    if not LoggingCombat then
+        return
+    end
+    LoggingCombat(enabled)
+    SyncLogState(announce)
 end
 
 local function ApplyFlatBackdrop(widget, bgR, bgG, bgB, bgA, borderR, borderG, borderB, borderA)
@@ -288,7 +490,7 @@ local function BuildMiniUI()
     end
 
     local ui = CreateFrame("Frame", "PilouCoachMiniUI", UIParent, "BackdropTemplate")
-    ui:SetSize(268, 118)
+    ui:SetSize(268, 136)
     ui:SetFrameStrata("LOW")
     ui:SetClampedToScreen(true)
     ui:SetMovable(true)
@@ -346,7 +548,7 @@ local function BuildMiniUI()
             return
         end
         local active = LoggingCombat()
-        LoggingCombat(not active)
+        SetLoggingCombat(not active, true)
         UpdateMiniUI()
     end)
     ui.logToggleBtn = logToggleBtn
@@ -383,7 +585,26 @@ local function BuildMiniUI()
     bagCountText:SetText("Sacs: 0")
     ui.bagCountText = bagCountText
 
-    -- Row 3: Last pull summary
+    -- Row 3: Log timestamp + Dummy combat timer
+    local logInfoText = ui:CreateFontString(nil, "OVERLAY")
+    logInfoText:SetFont(STANDARD_TEXT_FONT, 9, "")
+    logInfoText:SetPoint("TOPLEFT", 8, -82)
+    logInfoText:SetJustifyH("LEFT")
+    logInfoText:SetWordWrap(false)
+    logInfoText:SetTextColor(0.76, 0.81, 0.88, 1)
+    logInfoText:SetText(L("log_info_off"))
+    ui.logInfoText = logInfoText
+
+    local timerText = ui:CreateFontString(nil, "OVERLAY")
+    timerText:SetFont(STANDARD_TEXT_FONT, 9, "")
+    timerText:SetPoint("TOPRIGHT", -8, -82)
+    timerText:SetJustifyH("RIGHT")
+    timerText:SetWordWrap(false)
+    timerText:SetTextColor(0.68, 0.74, 0.82, 1)
+    timerText:SetText(L("dummy_timer_none"))
+    ui.timerText = timerText
+
+    -- Row 4: Last pull summary
     local pullText = ui:CreateFontString(nil, "OVERLAY")
     pullText:SetFont(STANDARD_TEXT_FONT, 9, "")
     pullText:SetPoint("BOTTOMLEFT", 8, 22)
@@ -410,11 +631,38 @@ local function BuildMiniUI()
     return ui
 end
 
+local function UpdateLogAndTimerTexts()
+    if not miniUI then
+        return
+    end
+    if miniUI.logInfoText then
+        if logState.active then
+            local clock = logState.startedClock ~= "" and logState.startedClock or FormatClock()
+            miniUI.logInfoText:SetText(string.format(L("log_info_on"), clock))
+        elseif logState.stoppedClock ~= "" then
+            miniUI.logInfoText:SetText(string.format(L("log_info_off_at"), logState.stoppedClock))
+        else
+            miniUI.logInfoText:SetText(L("log_info_off"))
+        end
+    end
+    if miniUI.timerText then
+        if dummyCombat.active then
+            local elapsed = math.max(0, GetTime() - dummyCombat.startTime)
+            miniUI.timerText:SetText(string.format(L("dummy_timer_live"), FormatDuration(elapsed)))
+        elseif type(dummyCombat.lastDuration) == "number" then
+            miniUI.timerText:SetText(string.format(L("dummy_timer_last"), FormatDuration(dummyCombat.lastDuration)))
+        else
+            miniUI.timerText:SetText(L("dummy_timer_none"))
+        end
+    end
+end
+
 UpdateMiniUI = function()
     if not miniUI then
         return
     end
-    local isLogging = LoggingCombat and LoggingCombat() or false
+    SyncLogState(false)
+    local isLogging = logState.active
     if isLogging then
         miniUI.statusText:SetText("|cff00ff88ON|r")
         miniUI.logToggleBtn.label:SetText(L("stop_log"))
@@ -432,6 +680,7 @@ UpdateMiniUI = function()
     local bagCount = CountTableEntries(PilouCoachCharDB.bags)
     miniUI.bagCountText:SetText(string.format(L("bags_fmt"), bagCount))
     miniUI.stratBtn.label:SetText(string.format(L("strat_fmt"), PilouCoachDB.strat or "default"))
+    UpdateLogAndTimerTexts()
 
     local lp = PilouCoachData and PilouCoachData.lastPull
     if type(lp) == "table" and type(lp.dps) == "number" then
@@ -463,23 +712,107 @@ UpdateMiniUI = function()
     end
 end
 
-local function CheckDummyTarget()
+local function IsTargetDummy()
     if not UnitExists("target") or UnitIsPlayer("target") then
-        return
+        return false, nil
     end
-    local name = (UnitName("target") or ""):lower()
-    if name:find("dummy") or name:find("mannequin") or name:find("training") then
+    local ok, isDummy, rawName = pcall(function()
+        local name = UnitName("target") or ""
+        local lower = name:lower()
+        local matched = lower:find("dummy") or lower:find("mannequin") or lower:find("training")
+        return matched ~= nil, name
+    end)
+    if ok and isDummy then
+        return true, rawName
+    end
+    return false, nil
+end
+
+local function CheckDummyTarget()
+    local isDummy = IsTargetDummy()
+    if isDummy then
         if LoggingCombat and not LoggingCombat() then
-            LoggingCombat(true)
-            print(L("auto_log"))
+            SetLoggingCombat(true, false)
+            print(string.format(L("auto_log"), logState.startedClock ~= "" and logState.startedClock or FormatClock()))
         end
     end
+end
+
+local function StartDummyTimer(targetName)
+    if dummyCombat.active then
+        return
+    end
+    local nowClock = FormatClock()
+    local nowEpoch = time()
+    dummyCombat.active = true
+    dummyCombat.startTime = GetTime()
+    dummyCombat.startEpoch = nowEpoch
+    dummyCombat.startClock = nowClock
+    dummyCombat.target = targetName or ""
+
+    if LoggingCombat and not LoggingCombat() then
+        SetLoggingCombat(true, false)
+        print(string.format(L("auto_log"), logState.startedClock ~= "" and logState.startedClock or nowClock))
+    end
+    print(string.format(L("dummy_start_msg"), nowClock, dummyCombat.target ~= "" and dummyCombat.target or "?"))
+    UpdateMiniUI()
+end
+
+local function StopDummyTimer()
+    if not dummyCombat.active then
+        return
+    end
+    local elapsed = math.max(0, GetTime() - dummyCombat.startTime)
+    local endClock = FormatClock()
+    local endEpoch = time()
+    dummyCombat.active = false
+    dummyCombat.lastDuration = elapsed
+    dummyCombat.lastStartClock = dummyCombat.startClock
+    dummyCombat.lastEndClock = endClock
+
+    PilouCoachCharDB.lastDummyCombat = {
+        target = dummyCombat.target,
+        startClock = dummyCombat.startClock,
+        startEpoch = dummyCombat.startEpoch,
+        endClock = endClock,
+        endEpoch = endEpoch,
+        duration = math.floor(elapsed * 10 + 0.5) / 10,
+        logActive = LoggingCombat and LoggingCombat() or false,
+    }
+    print(string.format(L("dummy_end_msg"), endClock, FormatDuration(elapsed)))
+    UpdateMiniUI()
 end
 
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("BAG_UPDATE_DELAYED")
 frame:RegisterEvent("PLAYER_TARGET_CHANGED")
+frame:RegisterEvent("PLAYER_REGEN_DISABLED")
+frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+frame:RegisterEvent("TRAIT_CONFIG_UPDATED")
+frame:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
+
+local timerAccum = 0
+local logPollAccum = 0
+frame:SetScript("OnUpdate", function(_, elapsed)
+    if dummyCombat.active then
+        timerAccum = timerAccum + elapsed
+        if timerAccum >= 0.1 then
+            timerAccum = 0
+            UpdateLogAndTimerTexts()
+        end
+    else
+        timerAccum = 0
+    end
+
+    logPollAccum = logPollAccum + elapsed
+    if logPollAccum >= 1.0 then
+        logPollAccum = 0
+        if SyncLogState(false) then
+            UpdateMiniUI()
+        end
+    end
+end)
 
 frame:SetScript("OnEvent", function(_, event)
     if event == "PLAYER_LOGIN" then
@@ -493,6 +826,8 @@ frame:SetScript("OnEvent", function(_, event)
         if PilouCoachDB.uiShown == nil then
             PilouCoachDB.uiShown = true
         end
+        SyncLogState(false)
+        SyncTalentLoadout()
         ScanBags()
         BuildMiniUI()
         UpdateMiniUI()
@@ -505,6 +840,23 @@ frame:SetScript("OnEvent", function(_, event)
         ScanBags()
     elseif event == "PLAYER_TARGET_CHANGED" then
         CheckDummyTarget()
+        if UnitAffectingCombat and UnitAffectingCombat("player") and not dummyCombat.active then
+            local isDummy, targetName = IsTargetDummy()
+            if isDummy then
+                StartDummyTimer(targetName)
+                return
+            end
+        end
+        UpdateMiniUI()
+    elseif event == "PLAYER_REGEN_DISABLED" then
+        local isDummy, targetName = IsTargetDummy()
+        if isDummy then
+            StartDummyTimer(targetName)
+        end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        StopDummyTimer()
+    elseif event == "TRAIT_CONFIG_UPDATED" or event == "PLAYER_SPECIALIZATION_CHANGED" then
+        SyncTalentLoadout()
         UpdateMiniUI()
     end
 end)
@@ -554,7 +906,7 @@ SlashCmdList.PILOUCOACH = function(msg)
         print(string.format(L("scan_reload"), count))
     elseif cmd == "log" then
         if LoggingCombat then
-            LoggingCombat(not LoggingCombat())
+            SetLoggingCombat(not LoggingCombat(), true)
             UpdateMiniUI()
         end
     elseif cmd == "lang" and rest ~= "" then

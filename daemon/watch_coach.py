@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from log_parser import PoteauTracker, parse_file_full
+from log_parser import PoteauTracker, extract_char_name, parse_file_full
 from llm_coach import (
     DEFAULT_GEMINI_ANALYSIS_PATH,
     DEFAULT_LLM_CACHE_PATH,
@@ -19,18 +20,30 @@ from llm_coach import (
 )
 from pull_coach import (
     DEFAULT_AI_PROMPTS_DIR,
+    DEFAULT_REF_CACHE_PATH,
     DEFAULT_SIMC_JSON,
+    DEFAULT_SIMC_JSON_AOE,
     analyze_pull_record,
     build_llm_payload,
     format_cache_status_from_file,
     format_coach_summary,
     format_compact_debrief,
     format_pull_type_title,
+    infer_scenario_hint,
     load_pulls_jsonl,
     load_simc_reference,
     parse_data_lua,
+    resolve_simc_profile_for_spec,
+    resolve_simc_reference_for_pull,
 )
-from simc_runner import DEFAULT_CACHE_PATH, DEFAULT_MAX_PROFILESETS, write_atomic_utf8
+from simc_runner import (
+    DEFAULT_CACHE_PATH,
+    DEFAULT_MAX_PROFILESETS,
+    compute_buff_signature,
+    parse_saved_variables_talents,
+    run_simc_build_reference,
+    write_atomic_utf8,
+)
 
 DEFAULT_WOW_DIR = Path(r"C:\Apps\World of Warcraft\_retail_")
 DEFAULT_COMBAT_LOG = DEFAULT_WOW_DIR / "Logs" / "WoWCombatLog.txt"
@@ -149,11 +162,93 @@ def save_last_pull(out_path: Path, summary: dict[str, object]) -> None:
     write_atomic_utf8(out_path, payload)
 
 
+_SV_PLAYER_RE = re.compile(r'(?:\[\s*["\']player["\']\s*\]|\bplayer\b)\s*=\s*"([^"]+)"')
+_SV_SPEC_RE = re.compile(r'(?:\[\s*["\'](?:specID|spec_id|specId)["\']\s*\]|\b(?:specID|spec_id|specId)\b)\s*=\s*(\d+)')
+
+
+def resolve_latest_saved_vars(configured: Path, wow_dir: Path | None = None) -> Path:
+    """Resolve explicit SavedVariables path or auto-discover the newest PilouCoach.lua."""
+    raw = str(configured)
+    if "<" not in raw and configured.exists():
+        return configured
+    search_root = (wow_dir or DEFAULT_WOW_DIR) / "WTF" / "Account"
+    if search_root.exists():
+        candidates = sorted(
+            search_root.glob("*/*/*/SavedVariables/PilouCoach.lua"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0]
+    return configured
+
+
+def extract_saved_vars_identity(sv_path: Path | None) -> tuple[str, int | None]:
+    """Extract (char_name, spec_id) from SavedVariables/PilouCoach.lua if available."""
+    if not sv_path or "<" in str(sv_path) or not sv_path.exists():
+        return "", None
+    char_name = ""
+    spec_id: int | None = None
+    try:
+        text = sv_path.read_text(encoding="utf-8-sig", errors="ignore")
+        m_player = _SV_PLAYER_RE.search(text)
+        if m_player:
+            char_name = extract_char_name(m_player.group(1))
+        m_spec = _SV_SPEC_RE.search(text)
+        if m_spec:
+            val = int(m_spec.group(1))
+            if val > 0:
+                spec_id = val
+    except (OSError, ValueError):
+        pass
+    if not char_name:
+        try:
+            # .../WTF/Account/<ACC>/<REALM>/<CHAR>/SavedVariables/PilouCoach.lua
+            parent_char = sv_path.parent.parent.name
+            if parent_char and "<" not in parent_char and parent_char.lower() != "savedvariables":
+                char_name = parent_char
+        except IndexError:
+            pass
+    return char_name, spec_id
+
+
+def resolve_simc_for_pull(
+    cfg: dict[str, object] | None,
+    default_profile: Path | None,
+    spec_id: object,
+) -> tuple[Path | None, bool]:
+    """Return (profile_path, simc_enabled) for a pull based on simc_profiles_by_spec."""
+    has_spec_map = (
+        isinstance(cfg, dict)
+        and isinstance(cfg.get("simc_profiles_by_spec"), dict)
+        and bool(cfg.get("simc_profiles_by_spec"))
+    )
+    spec_int: int | None = None
+    if isinstance(spec_id, (int, float)) and not isinstance(spec_id, bool):
+        spec_int = int(spec_id)
+    elif isinstance(spec_id, str) and spec_id.strip().isdigit():
+        spec_int = int(spec_id.strip())
+
+    if has_spec_map:
+        mapped = resolve_simc_profile_for_spec(cfg, spec_int)
+        if mapped is not None:
+            return mapped, True
+        return None, False
+
+    if default_profile is not None and default_profile.exists():
+        return default_profile, True
+    return None, False
+
+
 def append_pull_history(history_path: Path, summary: dict[str, object]) -> None:
     history_path.parent.mkdir(parents=True, exist_ok=True)
+    player_val = str(summary.get("player", "") or "")
+    char_name_val = str(summary.get("char_name") or extract_char_name(player_val))
     compact = {
         "mode": summary.get("mode", "poteau"),
-        "player": summary.get("player", ""),
+        "player": player_val,
+        "char_name": char_name_val,
+        "spec_id": summary.get("spec_id"),
         "target": summary.get("target", ""),
         "started_at": summary.get("started_at", ""),
         "ended_at": summary.get("ended_at", ""),
@@ -167,6 +262,12 @@ def append_pull_history(history_path: Path, summary: dict[str, object]) -> None:
         "max_gap_s": summary.get("max_gap_s", 0.0),
     }
     for extra_key in (
+        "scenario_hint",
+        "target_breakdown",
+        "buffs_detected",
+        "build_hash",
+        "talent_string",
+        "talent_spell_ids",
         "casts",
         "casts_start",
         "casts_success",
@@ -178,6 +279,7 @@ def append_pull_history(history_path: Path, summary: dict[str, object]) -> None:
         "interrupts",
         "gap_distribution",
         "spell_summary",
+        "cast_events",
         "failed_reasons",
         "delta_vs_prev",
     ):
@@ -265,12 +367,90 @@ def run_simc_update(
     return None
 
 
-def _resolve_simc_ref(simc_json_path: Path | None) -> dict[str, object] | None:
-    if simc_json_path:
-        return load_simc_reference(simc_json_path)
-    if DEFAULT_SIMC_JSON.exists():
-        return load_simc_reference(DEFAULT_SIMC_JSON)
-    return None
+def _resolve_simc_ref(
+    simc_json_path: Path | None,
+    pull: dict[str, object] | None = None,
+    cfg: dict[str, object] | None = None,
+) -> tuple[dict[str, object] | None, dict[str, object]]:
+    if simc_json_path and pull is None:
+        ref = load_simc_reference(simc_json_path)
+        meta: dict[str, object] = {
+            "build_hash": "generic",
+            "fight_style": str(ref.get("fight_style", "")) if isinstance(ref, dict) else "",
+            "desired_targets": ref.get("desired_targets") if isinstance(ref, dict) else None,
+            "scenario": "st",
+            "source": "generic_simc",
+            "json_path": str(simc_json_path),
+        }
+        return ref, meta
+    scenario_hint = "st"
+    build_hash = ""
+    buff_sig = "nobuff"
+    if isinstance(pull, dict):
+        scenario_hint = str(pull.get("scenario_hint") or infer_scenario_hint(str(pull.get("target", ""))))
+        build_hash = str(pull.get("build_hash", "") or "")
+        buffs_det = pull.get("buffs_detected")
+        if isinstance(buffs_det, dict):
+            buff_sig = compute_buff_signature(buffs_det)
+    ref_cache_path = Path(str(cfg.get("simc_ref_cache", DEFAULT_REF_CACHE_PATH))) if isinstance(cfg, dict) else DEFAULT_REF_CACHE_PATH
+    simc_json_st = simc_json_path if simc_json_path else (
+        Path(str(cfg["simc_json"])) if isinstance(cfg, dict) and cfg.get("simc_json") else DEFAULT_SIMC_JSON
+    )
+    simc_json_aoe = (
+        Path(str(cfg["simc_json_aoe"])) if isinstance(cfg, dict) and cfg.get("simc_json_aoe") else DEFAULT_SIMC_JSON_AOE
+    )
+    return resolve_simc_reference_for_pull(
+        scenario_hint=scenario_hint,
+        build_hash=build_hash,
+        ref_cache_path=ref_cache_path,
+        simc_json_st=simc_json_st,
+        simc_json_aoe=simc_json_aoe,
+        buff_sig=buff_sig,
+    )
+
+
+def ensure_simc_build_reference(
+    pull: dict[str, object],
+    simc_exe: Path | None,
+    profile_path: Path | None,
+    cfg: dict[str, object] | None = None,
+    force_resim: bool = False,
+) -> dict[str, object] | None:
+    """Auto-run SimC for the pull's exact build, scenario and detected buffs if not cached."""
+    if not simc_exe or not simc_exe.exists() or not profile_path or not profile_path.exists():
+        return None
+    scenario_hint = str(pull.get("scenario_hint") or infer_scenario_hint(str(pull.get("target", ""))))
+    scen = "aoe" if scenario_hint == "aoe" else "st"
+    talent_string = str(pull.get("talent_string", "") or "")
+    build_hash = str(pull.get("build_hash", "") or "")
+    spec_id_raw = pull.get("spec_id")
+    spec_id = int(spec_id_raw) if isinstance(spec_id_raw, (int, float)) and not isinstance(spec_id_raw, bool) else None
+    buffs_det = pull.get("buffs_detected") if isinstance(pull.get("buffs_detected"), dict) else None
+    ref_cache_path = Path(str(cfg.get("simc_ref_cache", DEFAULT_REF_CACHE_PATH))) if isinstance(cfg, dict) else DEFAULT_REF_CACHE_PATH
+    res = run_simc_build_reference(
+        simc_exe=simc_exe,
+        profile_path=profile_path,
+        scenario=scen,
+        talent_string=talent_string,
+        build_hash=build_hash,
+        spec_id=spec_id,
+        ref_cache_path=ref_cache_path,
+        force_resim=force_resim,
+        buffs_detected=buffs_det,
+    )
+    scen_res = (res.get("results") or {}).get(scen) if isinstance(res, dict) else None
+    if isinstance(scen_res, dict) and scen_res.get("status") == "ok":
+        cached_lbl = "cache" if scen_res.get("cached") else "calcule"
+        print(
+            f"[PilouCoach] SimC ref build ({cached_lbl}): build={res.get('build_hash')} "
+            f"scen={scen} buffs={scen_res.get('buff_sig')} dps={scen_res.get('dps')}"
+        )
+    elif isinstance(res, dict):
+        print(
+            f"[PilouCoach] SimC ref build avertissement: {scen_res or res}",
+            file=sys.stderr,
+        )
+    return res
 
 
 def analyze_pulls_history(
@@ -284,22 +464,27 @@ def analyze_pulls_history(
     llm_cache_path: Path = DEFAULT_LLM_CACHE_PATH,
     gemini_file: Path | None = None,
     as_json: bool = False,
+    default_profile: Path | None = None,
 ) -> dict[str, object] | None:
     pulls = load_pulls_jsonl(pulls_history_path)
     if not pulls:
         print(f"[Coach] Aucun pull trouvé dans {pulls_history_path}")
         return None
     data_lua = parse_data_lua(out_data)
-    simc_ref = _resolve_simc_ref(simc_json_path)
     indices = range(len(pulls)) if show_all else [len(pulls) - 1]
     analyses: list[dict[str, object]] = []
     for idx in indices:
+        pull_obj = pulls[idx]
+        simc_ref, simc_ref_meta = _resolve_simc_ref(simc_json_path, pull=pull_obj, cfg=cfg)
+        _, simc_enabled = resolve_simc_for_pull(cfg, default_profile, pull_obj.get("spec_id"))
         analysis = analyze_pull_record(
             pulls,
             idx,
             data_lua,
             sim_dps_override=sim_dps,
             simc_ref=simc_ref,
+            simc_enabled=simc_enabled or (sim_dps is not None),
+            simc_ref_meta=simc_ref_meta,
         )
         analyses.append(analysis)
 
@@ -314,14 +499,10 @@ def analyze_pulls_history(
         print(summary_text)
         last_summary_text = summary_text
         if coach_enabled:
-            llm_result = request_llm_advice(
-                build_llm_payload(analysis),
-                cfg=cfg,
-                cache_path=llm_cache_path,
+            print(
+                "[PilouCoach] Passe IA locale desactivee : "
+                "lancer l'analyse manuellement depuis PilouCoachWeb (export prompt IA tiers privilegie)."
             )
-            last_llm_result = llm_result
-            if llm_result is not None:
-                print(format_llm_output(llm_result))
 
     if gemini_file is not None:
         latest = analyses[-1]
@@ -373,6 +554,25 @@ def handle_pull_finished(
     llm_cache_path: Path = DEFAULT_LLM_CACHE_PATH,
     gemini_file: Path = DEFAULT_GEMINI_ANALYSIS_PATH,
 ) -> None:
+    sv_talents = parse_saved_variables_talents(saved_vars)
+    sv_char_name = str(sv_talents.get("char_name", "") or "")
+    sv_spec_id = sv_talents.get("spec_id")
+    if not str(summary.get("char_name") or "").strip():
+        fallback_char = extract_char_name(str(summary.get("player", "") or "")) or sv_char_name
+        summary["char_name"] = fallback_char
+        if not str(summary.get("player", "") or "").strip() and fallback_char:
+            summary["player"] = fallback_char
+    if summary.get("spec_id") is None and isinstance(sv_spec_id, int):
+        summary["spec_id"] = sv_spec_id
+    if not summary.get("scenario_hint"):
+        summary["scenario_hint"] = infer_scenario_hint(str(summary.get("target", "")))
+    if not summary.get("build_hash") and sv_talents.get("build_hash"):
+        summary["build_hash"] = str(sv_talents["build_hash"])
+    if not summary.get("talent_string") and sv_talents.get("talent_string"):
+        summary["talent_string"] = str(sv_talents["talent_string"])
+    if not summary.get("talent_spell_ids") and isinstance(sv_talents.get("talent_spell_ids"), list):
+        summary["talent_spell_ids"] = list(sv_talents["talent_spell_ids"])
+
     prev, matched = _load_previous_pull(summary, pulls_history_path, last_pull_path)
     if prev is not None:
         summary["delta_vs_prev"] = compute_delta_vs_prev(summary, prev, matched)
@@ -386,16 +586,34 @@ def handle_pull_finished(
         sign = "+" if float(delta["dps_pct"]) >= 0 else ""
         delta_info = f" ({sign}{delta['dps_pct']}% vs prev)"
 
+    who_char = str(summary.get("char_name") or "?")
+    who_spec = summary.get("spec_id")
+    who_label = f"{who_char} (spec {who_spec})" if who_spec is not None else who_char
     print(
-        f"[PilouCoach] Poteau termine: {summary['duration_s']}s | "
+        f"[PilouCoach] Poteau termine [{who_label}]: {summary['duration_s']}s | "
         f"DPS={summary['dps']}{delta_info} | hits={summary['hits']} (pets={summary.get('pet_hits', 0)}) | "
         f"owned={summary.get('owned_guids_count', 0)} | "
         f"gaps>1.6s={summary['gcd_gaps_gt_1_6s']} | max_gap={summary['max_gap_s']}s "
         f"-> {last_pull_path}"
     )
 
+    effective_profile, simc_enabled = resolve_simc_for_pull(cfg, profile, summary.get("spec_id"))
+    if not simc_enabled:
+        print(
+            f"[PilouCoach] Aucun profil .simc configure pour spec={summary.get('spec_id')} "
+            "-> delta SimC desactive (mode analyse rotation/trous uniquement)."
+        )
+    else:
+        ensure_simc_build_reference(
+            summary,
+            simc_exe=simc_exe,
+            profile_path=effective_profile,
+            cfg=cfg,
+            force_resim=force_resim,
+        )
+
     pulls = load_pulls_jsonl(pulls_history_path)
-    simc_ref = _resolve_simc_ref(simc_json_path)
+    simc_ref, simc_ref_meta = _resolve_simc_ref(simc_json_path, pull=summary, cfg=cfg) if simc_enabled else (None, None)
     compact_debrief = f"Pull poteau {summary['duration_s']}s | DPS {summary['dps']}{delta_info}"
     if pulls:
         pre_data = parse_data_lua(out_data)
@@ -403,8 +621,10 @@ def handle_pull_finished(
             pulls,
             len(pulls) - 1,
             pre_data,
-            sim_dps_override=sim_dps,
+            sim_dps_override=sim_dps if simc_enabled else None,
             simc_ref=simc_ref,
+            simc_enabled=simc_enabled,
+            simc_ref_meta=simc_ref_meta,
         )
         compact_debrief = format_compact_debrief(pre_analysis)
 
@@ -412,8 +632,8 @@ def handle_pull_finished(
         saved_vars=saved_vars,
         out_data=out_data,
         last_pull_path=last_pull_path,
-        simc_exe=simc_exe,
-        profile=profile,
+        simc_exe=simc_exe if simc_enabled else None,
+        profile=effective_profile if simc_enabled else None,
         debrief=compact_debrief,
         max_profilesets=simc_max_profilesets,
         force_resim=force_resim,
@@ -430,6 +650,7 @@ def handle_pull_finished(
         cfg=cfg,
         llm_cache_path=llm_cache_path,
         gemini_file=gemini_file,
+        default_profile=profile,
     )
 
 
@@ -445,7 +666,7 @@ def _pull_dedup_key(record: dict[str, object]) -> tuple[str, str, str, str, int]
 
 def reprocess_combat_log(
     log_path: Path,
-    player_name: str,
+    player_name: str | None,
     idle_timeout_s: float,
     last_pull_path: Path,
     pulls_history_path: Path,
@@ -469,8 +690,16 @@ def reprocess_combat_log(
         print(f"[PilouCoach] Retraitement impossible : fichier introuvable ({resolved})", file=sys.stderr)
         return 0
 
+    sv_talents = parse_saved_variables_talents(saved_vars)
+    sv_char_name, sv_spec_id = extract_saved_vars_identity(saved_vars)
     print(f"[PilouCoach] Retraitement du combat log : {resolved}")
-    sessions = parse_file_full(resolved, player_name=player_name, idle_timeout_s=idle_timeout_s)
+    sessions = parse_file_full(
+        resolved,
+        player_name=player_name,
+        idle_timeout_s=idle_timeout_s,
+        spec_id=sv_spec_id,
+        char_name=sv_char_name or None,
+    )
     existing = load_pulls_jsonl(pulls_history_path)
     seen_keys = {_pull_dedup_key(p) for p in existing}
 
@@ -478,6 +707,16 @@ def reprocess_combat_log(
     skipped = 0
     last_added: dict[str, object] | None = None
     for summary in sessions:
+        if not str(summary.get("char_name") or "").strip():
+            summary["char_name"] = extract_char_name(str(summary.get("player", "") or "")) or sv_char_name
+        if summary.get("spec_id") is None and sv_spec_id is not None:
+            summary["spec_id"] = sv_spec_id
+        if not summary.get("build_hash") and sv_talents.get("build_hash"):
+            summary["build_hash"] = str(sv_talents["build_hash"])
+        if not summary.get("talent_string") and sv_talents.get("talent_string"):
+            summary["talent_string"] = str(sv_talents["talent_string"])
+        if not summary.get("talent_spell_ids") and isinstance(sv_talents.get("talent_spell_ids"), list):
+            summary["talent_spell_ids"] = list(sv_talents["talent_spell_ids"])
         key = _pull_dedup_key(summary)
         if key in seen_keys:
             skipped += 1
@@ -493,6 +732,7 @@ def reprocess_combat_log(
         pull_type = format_pull_type_title(str(summary.get("mode", "poteau")))
         print(
             f"[PilouCoach] [{pull_type}] Pull ajoute : {summary.get('started_at', '?')} | "
+            f"{summary.get('char_name', '?')} (spec={summary.get('spec_id')}) | "
             f"{summary.get('duration_s', 0.0)}s | DPS={summary.get('dps', 0.0)}"
         )
 
@@ -502,8 +742,17 @@ def reprocess_combat_log(
     )
 
     if last_added is not None:
+        effective_profile, simc_enabled = resolve_simc_for_pull(cfg, profile, last_added.get("spec_id"))
+        if simc_enabled:
+            ensure_simc_build_reference(
+                last_added,
+                simc_exe=simc_exe,
+                profile_path=effective_profile,
+                cfg=cfg,
+                force_resim=force_resim,
+            )
         pulls = load_pulls_jsonl(pulls_history_path)
-        simc_ref = _resolve_simc_ref(simc_json_path)
+        simc_ref, simc_ref_meta = _resolve_simc_ref(simc_json_path, pull=last_added, cfg=cfg) if simc_enabled else (None, None)
         compact_debrief = f"Pull {last_added.get('duration_s', 0.0)}s | DPS {last_added.get('dps', 0.0)}"
         if pulls:
             pre_data = parse_data_lua(out_data)
@@ -511,16 +760,18 @@ def reprocess_combat_log(
                 pulls,
                 len(pulls) - 1,
                 pre_data,
-                sim_dps_override=sim_dps,
+                sim_dps_override=sim_dps if simc_enabled else None,
                 simc_ref=simc_ref,
+                simc_enabled=simc_enabled,
+                simc_ref_meta=simc_ref_meta,
             )
             compact_debrief = format_compact_debrief(pre_analysis)
         run_simc_update(
             saved_vars=saved_vars,
             out_data=out_data,
             last_pull_path=last_pull_path,
-            simc_exe=simc_exe,
-            profile=profile,
+            simc_exe=simc_exe if simc_enabled else None,
+            profile=effective_profile if simc_enabled else None,
             debrief=compact_debrief,
             max_profilesets=simc_max_profilesets,
             force_resim=force_resim,
@@ -536,6 +787,7 @@ def reprocess_combat_log(
             cfg=cfg,
             llm_cache_path=llm_cache_path,
             gemini_file=gemini_file,
+            default_profile=profile,
         )
     return added
 
@@ -560,17 +812,24 @@ def watch_loop(args: argparse.Namespace, cfg: dict[str, object] | None = None) -
     last_pull_path.parent.mkdir(parents=True, exist_ok=True)
     pulls_history_path.parent.mkdir(parents=True, exist_ok=True)
 
+    wow_dir = Path(str(cfg.get("wow_dir", DEFAULT_WOW_DIR))) if isinstance(cfg, dict) else DEFAULT_WOW_DIR
+    saved_vars = resolve_latest_saved_vars(saved_vars, wow_dir)
+    sv_char_name, sv_spec_id = extract_saved_vars_identity(saved_vars)
+
     tracker = PoteauTracker(
         player_name=args.player,
         idle_timeout_s=args.idle_timeout,
+        spec_id=sv_spec_id,
+        char_name=sv_char_name or None,
     )
 
     active_log = resolve_latest_combat_log(configured_log)
     last_sv_mtime: float | None = saved_vars.stat().st_mtime if saved_vars.exists() else None
     offset: int = active_log.stat().st_size if active_log.exists() else 0
 
+    player_label = args.player if args.player else f"auto-detection (SV: {sv_char_name or 'aucun'}, spec={sv_spec_id})"
     print("[PilouCoach] Daemon demarre (mode 0 token)")
-    print(f"  Joueur       : {args.player}")
+    print(f"  Joueur       : {player_label}")
     print(f"  Combat log   : {active_log} (seek fin offset={offset})")
     print(f"  SavedVars    : {saved_vars}")
     print(f"  Data.lua     : {out_data}")
@@ -652,18 +911,27 @@ def watch_loop(args: argparse.Namespace, cfg: dict[str, object] | None = None) -
                     gemini_file,
                 )
 
-            # 3) Detect SavedVariables mtime change -> trigger simc_runner.py
+            # 3) Detect SavedVariables mtime change -> refresh identity + trigger simc_runner.py
             if saved_vars.exists():
                 current_mtime = saved_vars.stat().st_mtime
                 if last_sv_mtime is None or current_mtime > last_sv_mtime:
                     last_sv_mtime = current_mtime
-                    print(f"[PilouCoach] Changement detecte dans {saved_vars.name} -> simc_runner.py")
+                    new_char_name, new_spec_id = extract_saved_vars_identity(saved_vars)
+                    if new_spec_id is not None:
+                        tracker.spec_id = new_spec_id
+                    if tracker.auto_detect_player and not tracker.active and new_char_name:
+                        tracker.char_name = new_char_name
+                    effective_profile, simc_enabled = resolve_simc_for_pull(cfg, profile, new_spec_id)
+                    print(
+                        f"[PilouCoach] Changement detecte dans {saved_vars.name} "
+                        f"(char={new_char_name or '?'}, spec={new_spec_id}) -> simc_runner.py"
+                    )
                     run_simc_update(
                         saved_vars,
                         out_data,
                         last_pull_path,
-                        simc_exe,
-                        profile,
+                        simc_exe if simc_enabled else None,
+                        effective_profile if simc_enabled else None,
                         max_profilesets=simc_max_profilesets,
                         force_resim=force_resim,
                         cache_path=cache_path,
@@ -707,8 +975,8 @@ def build_parser(cfg: dict[str, object]) -> argparse.ArgumentParser:
     parser.add_argument(
         "--player",
         type=str,
-        default=str(cfg.get("player", "Piloufä")),
-        help="Nom (ou prefixe) du personnage suivi (defaut: Piloufä)",
+        default=str(cfg.get("player", "") or "").strip() or None,
+        help="Nom (ou prefixe) du personnage suivi (defaut: auto-detection)",
     )
     parser.add_argument(
         "--log",
@@ -752,7 +1020,7 @@ def build_parser(cfg: dict[str, object]) -> argparse.ArgumentParser:
         "--profile",
         type=Path,
         default=Path(str(cfg["profile"])) if cfg.get("profile") else None,
-        help="Chemin optionnel vers le profil .simc de Pilou",
+        help="Chemin optionnel vers le profil .simc par defaut",
     )
     parser.add_argument(
         "--simc-max-profilesets",
@@ -855,6 +1123,18 @@ def build_parser(cfg: dict[str, object]) -> argparse.ArgumentParser:
         default=False,
         help="Active le hook coaching (desactive par defaut pour 0 token).",
     )
+    parser.add_argument(
+        "--simc-build",
+        action="store_true",
+        default=False,
+        help="Relance SimC sur le build actif (talents SavedVariables) et met a jour simc_ref_cache.json.",
+    )
+    parser.add_argument(
+        "--scenario",
+        choices=["st", "aoe", "both"],
+        default="both",
+        help="Scenario pour --simc-build (st, aoe, both; defaut: both).",
+    )
     return parser
 
 
@@ -870,6 +1150,25 @@ def main() -> None:
 
     parser = build_parser(cfg)
     args = parser.parse_args()
+    if args.simc_build:
+        wow_dir = Path(str(cfg.get("wow_dir", DEFAULT_WOW_DIR))) if isinstance(cfg, dict) else DEFAULT_WOW_DIR
+        sv_path = resolve_latest_saved_vars(args.saved_vars, wow_dir)
+        talents = parse_saved_variables_talents(sv_path)
+        spec_id = talents.get("spec_id")
+        eff_profile, _ = resolve_simc_for_pull(cfg, args.profile, spec_id)
+        ref_cache_path = Path(str(cfg.get("simc_ref_cache", DEFAULT_REF_CACHE_PATH))) if isinstance(cfg, dict) else DEFAULT_REF_CACHE_PATH
+        res = run_simc_build_reference(
+            simc_exe=args.simc_exe,
+            profile_path=eff_profile or args.profile,
+            scenario=args.scenario,
+            talent_string=str(talents.get("talent_string", "") or ""),
+            build_hash=str(talents.get("build_hash", "") or ""),
+            spec_id=int(spec_id) if isinstance(spec_id, int) else None,
+            ref_cache_path=ref_cache_path,
+            force_resim=args.force_resim,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
     if args.reprocess_log is not None or args.reprocess_latest:
         target_log = args.reprocess_log if args.reprocess_log is not None else args.log
         reprocess_combat_log(
@@ -896,7 +1195,7 @@ def main() -> None:
     if args.analyze_pulls:
         if args.refresh_simc:
             pulls = load_pulls_jsonl(args.pulls_history)
-            simc_ref = _resolve_simc_ref(args.simc_json)
+            simc_ref, simc_ref_meta = _resolve_simc_ref(args.simc_json, pull=(pulls[-1] if pulls else None), cfg=cfg)
             debrief = None
             if pulls:
                 pre_data = parse_data_lua(args.out_data)
@@ -906,14 +1205,15 @@ def main() -> None:
                     pre_data,
                     sim_dps_override=args.sim_dps,
                     simc_ref=simc_ref,
+                    simc_ref_meta=simc_ref_meta,
                 )
                 debrief = format_compact_debrief(pre_analysis)
             run_simc_update(
                 saved_vars=args.saved_vars,
                 out_data=args.out_data,
                 last_pull_path=args.last_pull,
-                simc_exe=args.simc_exe,
-                profile=args.profile,
+                simc_exe=args.simc_exe if (not pulls or resolve_simc_for_pull(cfg, args.profile, pulls[-1].get("spec_id"))[1]) else None,
+                profile=(resolve_simc_for_pull(cfg, args.profile, pulls[-1].get("spec_id"))[0] if pulls else args.profile),
                 debrief=debrief,
                 max_profilesets=args.simc_max_profilesets,
                 force_resim=args.force_resim,
@@ -930,6 +1230,7 @@ def main() -> None:
                 llm_cache_path=args.llm_cache,
                 gemini_file=args.gemini_file,
                 as_json=args.json,
+                default_profile=args.profile,
             )
         else:
             analyze_pulls_history(
@@ -943,6 +1244,7 @@ def main() -> None:
                 llm_cache_path=args.llm_cache,
                 gemini_file=args.gemini_file,
                 as_json=args.json,
+                default_profile=args.profile,
             )
             if not args.json:
                 print(format_cache_status_from_file(args.simc_cache))

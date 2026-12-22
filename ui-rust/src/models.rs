@@ -6,6 +6,12 @@ pub struct PullRecord {
     pub ended_at: String,
     #[serde(default)]
     pub dps: f64,
+    #[serde(default)]
+    pub player: String,
+    #[serde(default)]
+    pub char_name: String,
+    #[serde(default)]
+    pub spec_id: Option<u32>,
 }
 
 impl PullRecord {
@@ -16,6 +22,20 @@ impl PullRecord {
             "—".to_string()
         } else {
             self.ended_at.clone()
+        }
+    }
+
+    pub fn display_char_spec(&self) -> String {
+        let name = if !self.char_name.trim().is_empty() {
+            self.char_name.trim()
+        } else {
+            self.player.split('-').next().unwrap_or("").trim()
+        };
+        match (name.is_empty(), self.spec_id) {
+            (false, Some(spec)) => format!("{name} · spec {spec}"),
+            (false, None) => name.to_string(),
+            (true, Some(spec)) => format!("spec {spec}"),
+            (true, None) => "—".to_string(),
         }
     }
 }
