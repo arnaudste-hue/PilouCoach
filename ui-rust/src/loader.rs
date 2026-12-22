@@ -1,4 +1,4 @@
-use crate::models::{CoachSnapshot, DataLuaStatus, PullRecord};
+use crate::models::{CoachSnapshot, DataLuaStatus, PullRecord, SimcRefStatus};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ pub struct CoachPaths {
     pub ai_prompts_dir: PathBuf,
     pub data_lua: PathBuf,
     pub simc_profile: PathBuf,
+    pub simc_ref_cache: PathBuf,
 }
 
 impl CoachPaths {
@@ -37,6 +38,7 @@ impl CoachPaths {
             ai_prompts_dir: root.join("history").join("ai_prompts"),
             data_lua: root.join("addon").join("PilouCoach").join("Data.lua"),
             simc_profile: root.join("pilou.simc"),
+            simc_ref_cache: root.join("daemon").join("simc_ref_cache.json"),
             root,
         }
     }
@@ -197,8 +199,7 @@ impl HealthChecks {
         !(self.wow_logs.ok
             && self.saved_vars.ok
             && self.simc_exe.ok
-            && self.simc_profile.ok
-            && self.llm.ok)
+            && self.simc_profile.ok)
     }
 
     pub fn run(paths: &CoachPaths, cfg: &ConfigForm) -> Self {
@@ -462,7 +463,7 @@ fn check_llm(cfg: &ConfigForm) -> CheckItem {
     }
     CheckItem {
         ok: false,
-        detail: "non configuré".to_string(),
+        detail: "optionnel (prompt IA tiers manuel)".to_string(),
     }
 }
 
@@ -490,6 +491,7 @@ impl FileStamp {
 pub struct AllStamps {
     pub last_pull: FileStamp,
     pub data_lua: FileStamp,
+    pub simc_ref_cache: FileStamp,
 }
 
 impl AllStamps {
@@ -497,6 +499,7 @@ impl AllStamps {
         Self {
             last_pull: FileStamp::from_path(&paths.last_pull),
             data_lua: FileStamp::from_path(&paths.data_lua),
+            simc_ref_cache: FileStamp::from_path(&paths.simc_ref_cache),
         }
     }
 }
@@ -529,6 +532,95 @@ fn parse_data_lua_status(path: &Path) -> DataLuaStatus {
     }
 }
 
+fn load_simc_ref_status(path: &Path, last_pull: Option<&PullRecord>) -> SimcRefStatus {
+    let Some(pull) = last_pull else {
+        return SimcRefStatus {
+            matched: false,
+            partial: false,
+            detail: "en attente d'un pull".to_string(),
+        };
+    };
+    let hash = pull.build_hash.trim();
+    if hash.is_empty() {
+        return SimcRefStatus {
+            matched: false,
+            partial: false,
+            detail: "build_hash absent".to_string(),
+        };
+    }
+    let scenario = if pull.scenario_hint.trim().is_empty() {
+        "st"
+    } else {
+        pull.scenario_hint.trim()
+    };
+    let want_key = format!("{hash}:{scenario}");
+    let want_buff = pull.buff_sig();
+
+    let Ok(raw) = read_text_utf8_bom(path) else {
+        return SimcRefStatus {
+            matched: false,
+            partial: false,
+            detail: format!("cache absent ({want_key})"),
+        };
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return SimcRefStatus {
+            matched: false,
+            partial: false,
+            detail: "simc_ref_cache.json invalide".to_string(),
+        };
+    };
+    let Some(entries) = val.get("entries").and_then(|v| v.as_object()) else {
+        return SimcRefStatus {
+            matched: false,
+            partial: false,
+            detail: format!("entrée manquante ({want_key})"),
+        };
+    };
+    let Some(entry) = entries.get(&want_key) else {
+        return SimcRefStatus {
+            matched: false,
+            partial: false,
+            detail: format!("non simulé ({want_key})"),
+        };
+    };
+
+    let json_path = entry
+        .get("json_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let file_exists = !json_path.is_empty() && Path::new(json_path).is_file();
+    let entry_buff = entry
+        .get("buff_sig")
+        .and_then(|v| v.as_str())
+        .unwrap_or("nobuff");
+    let dps_opt = entry.get("dps").and_then(|v| v.as_f64());
+    let dps_str = dps_opt
+        .map(|d| format!("{:.0} DPS", d.round()))
+        .unwrap_or_else(|| "?".to_string());
+
+    if !file_exists {
+        return SimcRefStatus {
+            matched: false,
+            partial: true,
+            detail: format!("{want_key} · JSON manquant"),
+        };
+    }
+    if entry_buff != want_buff {
+        return SimcRefStatus {
+            matched: false,
+            partial: true,
+            detail: format!("{want_key} · buffs ≠ ({entry_buff} vs {want_buff})"),
+        };
+    }
+
+    SimcRefStatus {
+        matched: true,
+        partial: false,
+        detail: format!("{want_key} · {dps_str} · {entry_buff}"),
+    }
+}
+
 pub fn load_snapshot(paths: &CoachPaths) -> CoachSnapshot {
     let mut snap = CoachSnapshot::default();
 
@@ -542,5 +634,6 @@ pub fn load_snapshot(paths: &CoachPaths) -> CoachSnapshot {
     }
 
     snap.data_lua = parse_data_lua_status(&paths.data_lua);
+    snap.simc_ref = load_simc_ref_status(&paths.simc_ref_cache, snap.last_pull.as_ref());
     snap
 }

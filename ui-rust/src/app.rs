@@ -62,6 +62,7 @@ pub struct PilouCoachApp {
     web_task_rx: Option<Receiver<Result<String, String>>>,
     logs: VecDeque<String>,
     show_logs: bool,
+    web_alive: bool,
 }
 
 impl PilouCoachApp {
@@ -72,6 +73,7 @@ impl PilouCoachApp {
         let checks = HealthChecks::run(&paths, &config_form);
         let stamps = AllStamps::capture(&paths);
         let snapshot = load_snapshot(&paths);
+        let web_alive = probe_web_health(LOCAL_WEB_ADDR);
 
         let mut app = Self {
             paths,
@@ -91,6 +93,7 @@ impl PilouCoachApp {
             web_task_rx: None,
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             show_logs: false,
+            web_alive,
         };
         app.push_log(format!("[UI] Racine projet : {}", app.paths.root.display()));
         for w in &app.snapshot.warnings.clone() {
@@ -698,6 +701,7 @@ impl PilouCoachApp {
 
         if self.last_poll.elapsed() >= POLL_INTERVAL {
             self.last_poll = Instant::now();
+            self.web_alive = probe_web_health(LOCAL_WEB_ADDR);
             self.reload_if_changed(false);
         }
     }
@@ -872,6 +876,124 @@ impl PilouCoachApp {
         }
     }
 
+    fn render_service_lights(&mut self, ui: &mut egui::Ui) {
+        let daemon_ok = self.daemon_child.is_some();
+
+        let (addon_color, addon_detail) = match &self.snapshot.last_pull {
+            Some(p) if !p.build_hash.trim().is_empty() && !p.talent_spell_ids.is_empty() => {
+                let is_demo = p.build_hash.to_ascii_lowercase().starts_with("demo-");
+                let has_implosion = p.talent_spell_ids.contains(&196277);
+                let impl_tag = if has_implosion { " · Implosion OK" } else { "" };
+                let color = if is_demo { COLOR_AMBER } else { COLOR_GREEN };
+                (
+                    color,
+                    format!(
+                        "{} · {} talents{impl_tag}",
+                        p.build_hash.trim(),
+                        p.talent_spell_ids.len()
+                    ),
+                )
+            }
+            Some(p) if !p.build_hash.trim().is_empty() => {
+                (COLOR_AMBER, format!("{} · talents absents", p.build_hash.trim()))
+            }
+            _ => (COLOR_RED, "build_hash absent".to_string()),
+        };
+
+        let (pull_color, pull_detail) = match &self.snapshot.last_pull {
+            Some(p) if p.duration_s > 0.0 => {
+                let scen = if p.scenario_hint.trim().is_empty() {
+                    "?".to_string()
+                } else {
+                    p.scenario_hint.trim().to_ascii_uppercase()
+                };
+                let color = if scen == "?" { COLOR_AMBER } else { COLOR_GREEN };
+                (
+                    color,
+                    format!("{scen} · {:.1}s · {}", p.duration_s, p.buff_sig()),
+                )
+            }
+            _ => (COLOR_RED, "aucun pull".to_string()),
+        };
+
+        let simc_color = if self.snapshot.simc_ref.matched {
+            COLOR_GREEN
+        } else if self.snapshot.simc_ref.partial {
+            COLOR_AMBER
+        } else {
+            COLOR_RED
+        };
+        let simc_detail = self.snapshot.simc_ref.detail.clone();
+
+        let (web_color, web_detail) = if self.web_alive {
+            (COLOR_GREEN, format!("actif ({LOCAL_WEB_URL})"))
+        } else {
+            (COLOR_GRAY, "arrêté (cliquer Ouvrir DashWeb)".to_string())
+        };
+
+        let all_core_green = daemon_ok
+            && addon_color == COLOR_GREEN
+            && pull_color == COLOR_GREEN
+            && simc_color == COLOR_GREEN
+            && !self.checks.any_missing();
+        let any_core_red = addon_color == COLOR_RED
+            || pull_color == COLOR_RED
+            || simc_color == COLOR_RED
+            || self.checks.any_missing();
+
+        let (overall_text, overall_color) = if all_core_green {
+            ("Feu vert", COLOR_GREEN)
+        } else if any_core_red {
+            ("Incomplet", COLOR_RED)
+        } else {
+            ("À vérifier", COLOR_AMBER)
+        };
+
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("État des services")
+                        .small()
+                        .strong()
+                        .color(COLOR_ACCENT),
+                );
+                ui.add_space(4.0);
+                draw_status_dot(ui, overall_color, 4.5);
+                ui.label(
+                    RichText::new(overall_text)
+                        .small()
+                        .strong()
+                        .color(overall_color),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Revérifier").clicked() {
+                        self.checks = HealthChecks::run(&self.paths, &self.config_form);
+                        self.web_alive = probe_web_health(LOCAL_WEB_ADDR);
+                        self.reload_if_changed(true);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            service_row(
+                ui,
+                "Daemon local",
+                if daemon_ok { COLOR_GREEN } else { COLOR_RED },
+                if daemon_ok { "actif (0 appel IA auto)" } else { "arrêté" },
+            );
+            service_row(ui, "Addon / Build", addon_color, &addon_detail);
+            service_row(ui, "Pull / Fenêtre", pull_color, &pull_detail);
+            service_row(ui, "SimC build", simc_color, &simc_detail);
+            service_row(ui, "DashWeb", web_color, &web_detail);
+            service_row(
+                ui,
+                "Prompt IA tiers",
+                COLOR_GREEN,
+                "export manuel via DashWeb",
+            );
+        });
+    }
+
     fn render_checks(&mut self, ui: &mut egui::Ui) {
         let any_missing = self.checks.any_missing();
         let mut save_requested = false;
@@ -885,11 +1007,6 @@ impl PilouCoachApp {
                         .strong()
                         .color(COLOR_ACCENT),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Revérifier").clicked() {
-                        self.checks = HealthChecks::run(&self.paths, &self.config_form);
-                    }
-                });
             });
             ui.add_space(2.0);
 
@@ -897,7 +1014,7 @@ impl PilouCoachApp {
             check_row(ui, "SavedVariables", &self.checks.saved_vars);
             check_row(ui, "simc.exe", &self.checks.simc_exe);
             check_row(ui, "Profil pilou.simc", &self.checks.simc_profile);
-            check_row(ui, "Clé / endpoint LLM", &self.checks.llm);
+            check_row_optional(ui, "Clé / endpoint LLM", &self.checks.llm);
 
             if any_missing {
                 ui.separator();
@@ -921,10 +1038,6 @@ impl PilouCoachApp {
                         }
                         if !self.checks.simc_profile.ok {
                             inline_input(ui, "profile (.simc)", &mut self.config_form.profile);
-                        }
-                        if !self.checks.llm.ok {
-                            inline_input(ui, "llm_endpoint", &mut self.config_form.llm_endpoint);
-                            inline_input(ui, "llm_api_key", &mut self.config_form.llm_api_key);
                         }
                     });
                 if ui
@@ -1048,6 +1161,8 @@ impl eframe::App for PilouCoachApp {
                     ui.add_space(8.0);
                     self.render_actions(ctx, ui);
                     ui.add_space(8.0);
+                    self.render_service_lights(ui);
+                    ui.add_space(6.0);
                     self.render_checks(ui);
                     ui.add_space(6.0);
                     self.render_advanced(ui);
@@ -1101,13 +1216,22 @@ fn draw_status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
     ui.painter().circle_filled(rect.center(), radius, color);
 }
 
-fn check_row(ui: &mut egui::Ui, label: &str, item: &CheckItem) {
+fn service_row(ui: &mut egui::Ui, label: &str, color: Color32, detail: &str) {
     ui.horizontal(|ui| {
-        let color = if item.ok { COLOR_GREEN } else { COLOR_RED };
         draw_status_dot(ui, color, 4.0);
         ui.label(RichText::new(label).small().strong().color(COLOR_TEXT));
-        ui.label(RichText::new(&item.detail).small().color(COLOR_MUTED));
+        ui.label(RichText::new(detail).small().color(COLOR_MUTED));
     });
+}
+
+fn check_row(ui: &mut egui::Ui, label: &str, item: &CheckItem) {
+    let color = if item.ok { COLOR_GREEN } else { COLOR_RED };
+    service_row(ui, label, color, &item.detail);
+}
+
+fn check_row_optional(ui: &mut egui::Ui, label: &str, item: &CheckItem) {
+    let color = if item.ok { COLOR_GREEN } else { COLOR_GRAY };
+    service_row(ui, label, color, &item.detail);
 }
 
 fn inline_input(ui: &mut egui::Ui, label: &str, value: &mut String) {
