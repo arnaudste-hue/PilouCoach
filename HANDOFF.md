@@ -29,14 +29,21 @@ C:\temp\PilouCoach\
 │   ├── pulls.jsonl                # Historique append-only (dédoublonné lors du retraitement)
 │   ├── gemini_analysis.json       # Bundle compact + réponse LLM pour l'UI et Gemini
 │   └── ai_prompts\                # Prompts autonomes prêts à copier-coller (Poteau_*.md, MM+_*.md, Raid_*.md)
-└── ui-rust\                       # Dashboard desktop natif (eframe/egui, 0 Web/Electron)
-    ├── Cargo.toml
-    ├── src\main.rs
-    ├── src\i18n.rs                # Traduction FR / EN
-    ├── src\models.rs              # Désérialisation JSON tolérante + matching sorts par spell ID
-    ├── src\loader.rs              # Lecture seule (polling 2s mtime/taille) + lecture/écriture config.json
-    ├── src\app.rs                 # UI sombre, daemon embarqué, journal live, Config, Retraiter log, Réanalyser
-    └── target\release\piloucoach-ui.exe
+├── ui-rust\                       # Fenêtre de contrôle minimale du daemon (eframe/egui, 0 Web/Electron)
+│   ├── Cargo.toml
+│   ├── src\main.rs                # Fenêtre 460×380 ("PilouCoach — Contrôle")
+│   ├── src\models.rs              # État minimal (last_pull, data_lua.mode, warnings)
+│   ├── src\loader.rs              # Polling 2s + HealthChecks + config.json (incluant web_url)
+│   ├── src\app.rs                 # Daemon embarqué, journal repliable, Réanalyser, DashWeb, ai_prompts
+│   └── target\release\piloucoach-ui.exe
+```
+
+Dépôt compagnon :
+```text
+C:\temp\PilouCoachWeb\             # Service web & API Node.js/Express + React/Vite/TS (commit c5cb98f)
+├── server.ts                      # Express (port 3000) : /api/health, /api/coach (v5), proxys Wowhead/icônes
+├── docs\SERVICE_API.md            # Spécification des endpoints et schémas JSON
+└── src\                           # UI bilingue FR/EN, parseur ACL v22 navigateur, SpellIcon, exports Data.lua/config.json
 ```
 
 ## 2. Ce qui fonctionne déjà
@@ -60,12 +67,16 @@ C:\temp\PilouCoach\
   - Routage auto LLM : `PILOU_LLM_ENDPOINT` (local `llama.cpp`) > `PILOU_LLM_API_KEY` / `OPENAI_API_KEY` > `GEMINI_API_KEY` (`gemini-3.5-flash-lite` par défaut).
   - Timeout court `15s`, 1 seul retry sur `429`/`503`.
   - Sauvegarde auto d'un fichier Markdown autonome par pull dans `history\ai_prompts\` (`Poteau_*.md`, `MM+_*.md`, `Raid_*.md`).
-- **App desktop Rust (`piloucoach-ui.exe`, ~3.8 Mo)** :
-  - Thème sombre haut contraste forcé (`Theme::Dark`, `override_text_color`).
+- **Fenêtre desktop Rust (`piloucoach-ui.exe` — *PilouCoach — Contrôle*)** :
+  - Refactorée en **fenêtre minimale de contrôle du daemon** (`460×380`, thème sombre haut contraste, `i18n.rs` supprimé).
   - **Embarque le daemon** (`python -u watch_coach.py --coach`, `CREATE_NO_WINDOW`, `PYTHONUTF8=1`, arrêt propre à la fermeture) avec bouton `Daemon ON/OFF`.
-  - Panneau bas **Journal / Activité** redimensionnable (flux live `[UI]`, `[Daemon]`, `[Err]`).
-  - Boutons **`Réanalyser`**, **`Retraiter log`**, **`FR / EN`** (persisté dans `config.json`), **`Config`** (édition de tous les chemins + `simc_exe`, `profile`, `simc_json`, `llm_model`).
-  - Tableau des sorts triable (matching FR ↔ EN par **spell ID**), KPIs, carte **Avis Coach IA**, top 5 vrais trous, historique cliquable.
+  - Affiche les vérifications d'état (`HealthChecks`), le dernier pull (`last_pull`), le mode `Data.lua` et un panneau **Journal** repliable (`[UI]`, `[Daemon]`, `[Err]`).
+  - Actions rapides : **`Réanalyser`** (`--analyze-pulls --coach`), ouverture **DashWeb** via `web_url` (`config.json` / `config.example.json`), et ouverture du dossier `history\ai_prompts\`.
+- **Service Web compagnon (`C:\temp\PilouCoachWeb`, commit `c5cb98f`)** :
+  - Stack Express + React/Vite/TypeScript (`server.ts`, port `3000`), `GEMINI_API_KEY` strictement côté serveur.
+  - **`PROMPT_VERSION = 5`** sur `POST /api/coach` (`@google/genai`, cache SHA-256 `v5|lang|model|payload`, modèles `gemini-3.5-flash-lite` / `gemini-helium`) avec analyse JSON enrichie : `resume_executif`, `diagnostic_rotation`, `temps_morts_execution`, `analyse_sorts` (verdict + écart CPM + conseil sort par sort) et `plan_prochain_pull` (3 priorités avec gain attendu).
+  - Proxys sécurisés **Wowhead Retail** & icônes Blizzard (`GET /api/spell/:spellId?lang=fr|en`, `GET /api/spell-icon/:icon`) avec cache mémoire serveur, utilisés par `src/components/SpellIcon.tsx`.
+  - Parseur ACL v22 navigateur, détection des écarts AoE vs monocible, exports Markdown / `Data.lua` / `config.json`.
 - **Addon WoW (`addon\PilouCoach\Core.lua`)** :
   - Multilangue FR/EN auto (`GetLocale()`) + `/pc lang fr|en|auto`.
   - 4e ligne affichant `PilouCoachData.debrief` (synchro `Data.lua`).
@@ -110,11 +121,13 @@ cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 - `PILOU_LLM_ENDPOINT` (ex: `http://127.0.0.1:8080` pour `llama.cpp` / Ollama / LM Studio)
 - `PILOU_LLM_API_KEY` ou `OPENAI_API_KEY`
 
-## 4. Points d'attention & pistes pour demain
+## 4. Points d'attention & pistes pour la suite
 
 1. **Référence SimC AoE vs Monocible** : `_test_out.json` est actuellement en `fight_style=Patchwerk | desired_targets=1`. Générer un second rapport SimC AoE (ex. `_test_out_aoe.json` avec `desired_targets=5`) et sélectionner automatiquement la bonne référence selon `scenario_hint`.
-2. **Configurer `simc_exe` et `profile`** dans le panneau **`Config`** (ou `daemon\config.json`) pour activer `mode = "simc"` au lieu de `passthrough` et peupler `daemon\simc_cache.json`.
+2. **Configurer `simc_exe` et `profile`** dans `daemon\config.json` pour activer `mode = "simc"` au lieu de `passthrough` et peupler `daemon\simc_cache.json`.
 3. **Synchronisation addon** : vérifier que `Interface\AddOns\PilouCoach\` pointe (junction/copie) vers `C:\temp\PilouCoach\addon\PilouCoach\`, puis faire `/reload` après mise à jour de `Core.lua`.
 4. **Détection `MM+` / `Raid`** : utiliser `instanceType` / `ENCOUNTER_START` / `CHALLENGE_MODE_START` pour tagger automatiquement les pulls `mm+` et `raid` (actuellement les pulls poteau sont bien taggés `Poteau`).
-5. **UI Rust** : ajouter un bouton pour ouvrir directement le dossier `history\ai_prompts\` et nettoyer les warnings `dead_code` mineurs dans `models.rs` / `app.rs`.
-6. **Sélection de pull dans `ui-rust`** : afficher le `debrief`/conseil LLM spécifique au pull sélectionné dans l'historique (aujourd'hui la carte **Avis Coach IA** affiche toujours `gemini_analysis.json`, c.-à-d. le dernier pull analysé).
+5. **Alignement `PilouCoach` ↔ `PilouCoachWeb`** :
+   - Renseigner `web_url` dans `daemon\config.json` pour ouvrir directement `PilouCoachWeb` depuis `piloucoach-ui.exe`.
+   - Décider si `daemon\llm_coach.py` reste en `PROMPT_VERSION = 4` ou est aligné sur le schéma structuré `PROMPT_VERSION = 5` de `PilouCoachWeb`.
+   - Recompiler `piloucoach-ui.exe` (`cargo build --release`) après toute modification de `ui-rust\`.
