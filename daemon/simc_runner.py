@@ -502,19 +502,23 @@ def compute_build_ref_key(
     desired_targets: int | None = None,
     duration_bucket: str = "",
     buffs_mode: str = "",
+    fight_style: str = "",
+    scenario_id: str = "",
 ) -> str:
     """Build cache key.
 
     When extended pull parameters (gear_hash, desired_targets, duration_bucket, buffs_mode)
     are supplied, emits the composite key:
-        {build_hash}:{gear_hash}:{scenario}:t{targets}:{buffs_mode}:{duration_bucket}
+        {build_hash}:{gear_hash}:{scenario}:t{targets}:{buffs_mode}:{duration_bucket}[:{scenario_tag}]
     Otherwise returns the legacy {build_hash}:{scenario}[:{buff_sig}] format for backward compatibility.
     """
     clean_hash = (build_hash or "generic").strip().lower()
     clean_scen = _normalize_scenario(scenario)
     clean_buff = (buff_sig or "nobuff").strip().lower()
+    clean_fs = (fight_style or "").strip().lower()
+    clean_sid = re.sub(r"[^a-z0-9_-]+", "_", (scenario_id or "").strip().lower()).strip("_")
 
-    if gear_hash or desired_targets is not None or duration_bucket or buffs_mode:
+    if gear_hash or desired_targets is not None or duration_bucket or buffs_mode or clean_sid or (clean_fs and clean_fs != "patchwerk"):
         g_part = (gear_hash or "nogear").strip().lower()
         default_t = 5 if clean_scen == "aoe" else (2 if clean_scen == "cleave" else 1)
         t_val = max(1, int(desired_targets)) if desired_targets is not None else default_t
@@ -528,7 +532,12 @@ def compute_build_ref_key(
         else:
             b_part = f"{b_mode}-{clean_buff}"
         d_part = (duration_bucket or "180-360s").strip().lower()
-        return f"{clean_hash}:{g_part}:{clean_scen}:t{t_val}:{b_part}:{d_part}"
+        base_key = f"{clean_hash}:{g_part}:{clean_scen}:t{t_val}:{b_part}:{d_part}"
+        if clean_sid:
+            return f"{base_key}:{clean_sid}"
+        if clean_fs and clean_fs != "patchwerk":
+            return f"{base_key}:{clean_fs}"
+        return base_key
 
     if clean_buff in ("", "nobuff"):
         return f"{clean_hash}:{clean_scen}"
@@ -769,6 +778,9 @@ def export_simc_ref_bundle(
             "source": "simc",
             "build_ref_key": build_ref_key,
             "scenario": scen,
+            "scenario_id": str(entry.get("scenario_id", "") or ""),
+            "raid_events": list(entry.get("raid_events") or []) if isinstance(entry.get("raid_events"), list) else [],
+            "bloodlust_time": entry.get("bloodlust_time"),
             "spec_id": entry.get("spec_id"),
             "build_hash": b_hash,
             "gear_hash": gear_hash,
@@ -878,6 +890,28 @@ def _replace_talents_in_profile(profile_text: str, talent_string: str) -> str:
     return "\n".join(out_lines) + "\n"
 
 
+def _normalize_raid_events(raid_events: list[str] | None) -> list[str]:
+    if not raid_events:
+        return []
+    out: list[str] = []
+    for raw in raid_events:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("raid_events+="):
+            cleaned = cleaned[len("raid_events+="):].strip()
+        elif cleaned.startswith("raid_events="):
+            cleaned = cleaned[len("raid_events="):].strip()
+        if not cleaned.startswith("/"):
+            cleaned = f"/{cleaned}"
+        # Strict allowlist of safe SimC raid_event characters
+        if re.fullmatch(r"/[a-zA-Z0-9_.,=/:+-]+", cleaned):
+            out.append(cleaned)
+    return out
+
+
 def _compute_ref_sha256(
     profile_text: str,
     talent_string: str,
@@ -887,14 +921,19 @@ def _compute_ref_sha256(
     buff_options: list[str] | None = None,
     max_time: int | None = None,
     vary_combat_length: float = 0.05,
+    raid_events: list[str] | None = None,
+    bloodlust_time: int | None = None,
 ) -> str:
     norm = profile_text.replace("\r\n", "\n").replace("\r", "\n").strip()
     buffs_str = "\n".join(buff_options or [])
+    events_str = "\n".join(_normalize_raid_events(raid_events))
+    bl_str = str(bloodlust_time) if (bloodlust_time is not None and bloodlust_time >= 0) else ""
     time_str = f"{max_time if max_time is not None else 300}|{vary_combat_length:.2f}"
     raw = (
         f"{norm}\n---TALENTS---\n{talent_string.strip()}"
         f"\n---SCEN---\n{scenario}|{fight_style}|{desired_targets}|{time_str}"
         f"\n---BUFFS---\n{buffs_str}"
+        f"\n---EVENTS---\n{events_str}|bl={bl_str}"
     ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -909,11 +948,14 @@ def build_simc_profile_for_pull(
     vary_combat_length: float = 0.05,
     buffs_detected: dict[str, object] | None = None,
     buffs_mode: str | None = None,
+    raid_events: list[str] | None = None,
+    bloodlust_time: int | None = None,
 ) -> tuple[str, int, list[str]]:
-    """Generate a .simc profile aligned with a real pull's talents, targets, duration and buffs."""
+    """Generate a .simc profile aligned with a real pull's talents, targets, duration, buffs, and boss raid_events."""
     profile_with_talents = _replace_talents_in_profile(base_profile, talent_string)
-    max_time = max(30, int(round(duration_s))) if (duration_s is not None and duration_s > 0) else 300
+    max_time = max(15, int(round(duration_s))) if (duration_s is not None and duration_s > 0) else 300
     buff_options = build_simc_buff_options(buffs_detected, buffs_mode=buffs_mode)
+    norm_events = _normalize_raid_events(raid_events)
     sim_lines = [
         profile_with_talents.rstrip(),
         "",
@@ -922,8 +964,12 @@ def build_simc_profile_for_pull(
         f"max_time={max_time}",
         f"vary_combat_length={vary_combat_length:.2f}",
         *buff_options,
-        "",
     ]
+    if bloodlust_time is not None and bloodlust_time > 0:
+        sim_lines.append(f"bloodlust_time={int(bloodlust_time)}")
+    for ev in norm_events:
+        sim_lines.append(f"raid_events+={ev}")
+    sim_lines.append("")
     return "\n".join(sim_lines), max_time, buff_options
 
 
@@ -949,6 +995,9 @@ def run_simc_build_reference(
     fight_style: str | None = None,
     buffs_mode: str | None = None,
     vary_combat_length: float = 0.05,
+    raid_events: list[str] | None = None,
+    bloodlust_time: int | None = None,
+    scenario_id: str = "",
 ) -> dict[str, object]:
     """Run SimC aligned with the pull's exact build, gear, scenario, targets, duration, and buffs."""
     scen_norm = (scenario or "both").strip().lower()
@@ -991,6 +1040,7 @@ def run_simc_build_reference(
         else:
             eff_targets = 5 if scen == "aoe" else (2 if scen == "cleave" else 1)
 
+        norm_events = _normalize_raid_events(raid_events)
         sim_text, max_time, buff_options = build_simc_profile_for_pull(
             base_profile,
             talent_string=talent_string,
@@ -1000,6 +1050,8 @@ def run_simc_build_reference(
             vary_combat_length=vary_combat_length,
             buffs_detected=buffs_detected,
             buffs_mode=resolved_buffs_mode,
+            raid_events=norm_events,
+            bloodlust_time=bloodlust_time,
         )
         req_duration_bucket = compute_duration_bucket(float(max_time))
         cache_key = compute_build_ref_key(
@@ -1010,6 +1062,8 @@ def run_simc_build_reference(
             desired_targets=eff_targets,
             duration_bucket=req_duration_bucket,
             buffs_mode=resolved_buffs_mode,
+            fight_style=eff_fight_style,
+            scenario_id=scenario_id,
         )
         sha = _compute_ref_sha256(
             _replace_talents_in_profile(base_profile, talent_string),
@@ -1020,6 +1074,8 @@ def run_simc_build_reference(
             buff_options,
             max_time=max_time,
             vary_combat_length=vary_combat_length,
+            raid_events=norm_events,
+            bloodlust_time=bloodlust_time,
         )
 
         cached = cache_entries.get(cache_key)
@@ -1052,9 +1108,12 @@ def run_simc_build_reference(
 
         builds_dir = PROJECT_ROOT / "history" / "simc_builds"
         builds_dir.mkdir(parents=True, exist_ok=True)
+        scen_suffix = f"_{_safe_filename_part(scenario_id)}" if scenario_id else (
+            f"_{_safe_filename_part(eff_fight_style)}" if eff_fight_style.lower() != "patchwerk" else ""
+        )
         fname = (
             f"{_safe_filename_part(resolved_hash)}_{_safe_filename_part(gear_hash or 'nogear')}_"
-            f"{scen}_t{eff_targets}_{_safe_filename_part(resolved_buffs_mode)}_{_safe_filename_part(req_duration_bucket)}.json"
+            f"{scen}_t{eff_targets}_{_safe_filename_part(resolved_buffs_mode)}_{_safe_filename_part(req_duration_bucket)}{scen_suffix}.json"
         )
         target_json = out_aoe_json if scen == "aoe" else out_st_json
         out_json_path = (
@@ -1123,6 +1182,9 @@ def run_simc_build_reference(
             "build_hash": resolved_hash,
             "gear_hash": gear_hash,
             "scenario": scen,
+            "scenario_id": scenario_id,
+            "raid_events": norm_events,
+            "bloodlust_time": bloodlust_time,
             "spec_id": spec_id,
             "talent_string": talent_string,
             "fight_style": eff_fight_style,
@@ -1554,6 +1616,24 @@ def main() -> None:
         default="nobuff",
         help="Mode de buffs SimC (nobuff ou raidbuff).",
     )
+    parser.add_argument(
+        "--raid-events",
+        type=str,
+        default="",
+        help="Liste JSON ou separee par ';' de raid_events SimC (ex: '/adds,count=3,first=45,cooldown=60,duration=15').",
+    )
+    parser.add_argument(
+        "--bloodlust-time",
+        type=int,
+        default=None,
+        help="Timestamp (secondes) de Bloodlust/Heroisme pour SimC.",
+    )
+    parser.add_argument(
+        "--scenario-id",
+        type=str,
+        default="",
+        help="Identifiant stable du scenario boss/pull pour le cache SimC.",
+    )
     args = parser.parse_args()
 
     if args.simc_build:
@@ -1561,6 +1641,18 @@ def main() -> None:
         t_str = args.talent_string or str(talents.get("talent_string", "") or "")
         b_hash = args.build_hash or str(talents.get("build_hash", "") or "")
         s_id = args.spec_id if args.spec_id is not None else talents.get("spec_id")
+        parsed_raid_events: list[str] = []
+        raw_re = (args.raid_events or "").strip()
+        if raw_re:
+            if raw_re.startswith("["):
+                try:
+                    loaded = json.loads(raw_re)
+                    if isinstance(loaded, list):
+                        parsed_raid_events = [str(x) for x in loaded if isinstance(x, str)]
+                except json.JSONDecodeError:
+                    parsed_raid_events = [x.strip() for x in raw_re.split(";") if x.strip()]
+            else:
+                parsed_raid_events = [x.strip() for x in raw_re.split(";") if x.strip()]
         res = run_simc_build_reference(
             simc_exe=args.simc_exe,
             profile_path=args.profile,
@@ -1575,6 +1667,9 @@ def main() -> None:
             duration_s=args.duration_s,
             fight_style=args.fight_style,
             buffs_mode=args.buffs_mode,
+            raid_events=parsed_raid_events,
+            bloodlust_time=args.bloodlust_time,
+            scenario_id=args.scenario_id,
         )
         print(json.dumps(res, ensure_ascii=False))
         return

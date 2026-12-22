@@ -405,6 +405,40 @@ class TestSimcPipelineContract(unittest.TestCase):
                 self.assertEqual(d["status"], "proc_passif")
             self.assertNotEqual(d["status"], "not_talented")
 
+    def test_boss_scenario_raid_events_and_cache_key(self) -> None:
+        base = "warlock=Pilou\ntalents=ABC\n"
+        sim_text, max_time, _ = build_simc_profile_for_pull(
+            base,
+            fight_style="LightMovement",
+            desired_targets=1,
+            duration_s=245,
+            buffs_mode="raidbuff",
+            raid_events=[
+                "/adds,count=3,first=45,cooldown=60,duration=18",
+                "raid_events+=/invulnerable,first=120,cooldown=180,duration=12",
+                "/invalid;rm -rf /",
+            ],
+            bloodlust_time=180,
+        )
+        self.assertEqual(max_time, 245)
+        self.assertIn("fight_style=LightMovement", sim_text)
+        self.assertIn("bloodlust_time=180", sim_text)
+        self.assertIn("raid_events+=/adds,count=3,first=45,cooldown=60,duration=18", sim_text)
+        self.assertIn("raid_events+=/invulnerable,first=120,cooldown=180,duration=12", sim_text)
+        self.assertNotIn("rm -rf", sim_text)
+
+        key_boss = compute_build_ref_key(
+            "404acfd8",
+            "st",
+            gear_hash="abcd1234",
+            desired_targets=1,
+            duration_bucket="180-360s",
+            buffs_mode="raidbuff",
+            fight_style="LightMovement",
+            scenario_id="boss_2902_ulgrax",
+        )
+        self.assertEqual(key_boss, "404acfd8:abcd1234:st:t1:raidbuff:180-360s:boss_2902_ulgrax")
+
 
 if __name__ == "__main__":
     unittest.main()
